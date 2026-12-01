@@ -258,6 +258,47 @@ class TestAutomaticProcessSteps(FrappeTestCase):
 			self.assertEqual(export.call_args.kwargs["attempt_key"], failed.ausfuehrung_effect_key)
 		self.assertEqual(self.task().ausfuehrungsstatus, automatic.DONE)
 
+	def test_attachment_detail_is_locked_until_dispatch_commit(self):
+		instance = self.make_instance()
+		frappe.db.commit()
+		row = self.task()
+		detail = frappe.db.get_value("Prozess Aufgabe Datei", {"aufgabe_row_name": row.name}, "name")
+		frappe.db.set_value("Prozess Aufgabe Datei", detail, "file_url", "/private/files/approved.pdf")
+		frappe.db.commit()
+		capture = PaperlessExportTaskHandler.capture_automatic_input
+		dispatch = automatic._dispatch
+
+		def change_detail():
+			frappe.db.set_value("Prozess Aufgabe Datei", detail, "file_url", "/private/files/new.pdf")
+
+		def prove_capture_lock(handler, *args):
+			ready, value = capture(handler, *args)
+			if not args[2].ausfuehrung_dispatch_am:
+				self.assertEqual(value, "/private/files/approved.pdf")
+				with self.assertRaisesRegex(Exception, "(?i)lock wait timeout"):
+					self._committed_change(change_detail)
+			return ready, value
+
+		def after_dispatch(*args):
+			authorized = dispatch(*args)
+			self.assertTrue(authorized[1].ausfuehrung_dispatch_am)
+			self._committed_change(change_detail)
+			return authorized
+
+		with (
+			patch.object(automatic, "_dispatch", side_effect=after_dispatch),
+			patch.object(PaperlessExportTaskHandler, "capture_automatic_input", prove_capture_lock),
+			patch.object(PaperlessExportTaskHandler, "_request_export", return_value={"link": "https://paperless.example/documents/8"}) as export,
+		):
+			self.run_export()
+			export.assert_called_once()
+			self.assertEqual(export.call_args.args[-1], "/private/files/approved.pdf")
+		failed = self.task()
+		self.assertEqual(failed.ausfuehrungsstatus, automatic.FAILED)
+		self.assertTrue(failed.ausfuehrung_ungeklaert)
+		self.assertEqual(frappe.db.get_value("Prozess Aufgabe Datei", detail, "file_url"), "/private/files/new.pdf")
+		self.assertFalse(frappe.db.get_value("Prozess Aufgabe Datei", detail, "paperless_link"))
+
 	def test_email_draft_is_not_persisted_for_a_superseded_recipient(self):
 		instance = self.make_instance(task_type="email_draft")
 		frappe.db.commit()
@@ -377,12 +418,41 @@ class TestAutomaticProcessSteps(FrappeTestCase):
 		self.assertEqual(draft.subject, "Testentwurf")
 		self.assertEqual(frappe.db.count(draft.doctype, {"prozess_instanz": instance.name}), 1)
 
-	def test_expired_claim_reconciles_without_replaying(self):
-		with patch.object(PaperlessExportTaskHandler, "_request_export", side_effect=automatic.UncertainEffect("Offen")) as export:
-			instance = self.make_instance()
+	def test_lease_without_dispatch_blocks_live_worker_but_reclaims_expired_reservation(self):
+		instance = self.make_instance()
+		frappe.db.commit()
+		task = self.task()
+		engine, doc, row = automatic._load(instance.doctype, instance.name, task.name, lock=True)
+		self.assertTrue(automatic._claim(engine, doc, row))
+		frappe.db.commit()
+		reservation_key = row.ausfuehrung_effect_key
+		with patch.object(PaperlessExportTaskHandler, "_request_export", return_value={"link": "https://paperless.example/documents/7"}) as export:
+			self.run_export()
+			export.assert_not_called()
+			self.assertEqual(self.task().ausfuehrung_effect_key, reservation_key)
+			self.assertIsNone(self.task().ausfuehrung_dispatch_am)
+
+			frappe.db.set_value(row.doctype, row.name, "ausfuehrung_ablauf", add_to_date(now_datetime(), minutes=-1))
 			frappe.db.commit()
-			engine, doc, row = automatic._load(instance.doctype, instance.name, self.task().name, lock=True)
-			self.assertTrue(automatic._claim(engine, doc, row))
+			self.run_export()
+			export.assert_called_once()
+			self.assertFalse(export.call_args.kwargs["reconcile_only"])
+			self.assertNotEqual(export.call_args.kwargs["attempt_key"], reservation_key)
+		self.assertEqual(self.task().ausfuehrungsstatus, automatic.DONE)
+		self.assertEqual(self.task().ausfuehrung_versuche, 1)
+
+	def test_lease_after_dispatch_blocks_live_worker_and_only_reconciles_after_expiry(self):
+		instance = self.make_instance()
+		frappe.db.commit()
+		task = self.task()
+		engine, doc, row = automatic._load(instance.doctype, instance.name, task.name, lock=True)
+		self.assertTrue(automatic._claim(engine, doc, row))
+		frappe.db.commit()
+		approved = automatic._dispatch(instance.doctype, instance.name, row.name, row.ausfuehrung_token, frappe.session.user)
+		self.assertTrue(approved[1].ausfuehrung_dispatch_am)
+		with patch.object(PaperlessExportTaskHandler, "_request_export", side_effect=automatic.UncertainEffect("Offen")) as export:
+			self.run_export()
+			export.assert_not_called()
 			frappe.db.set_value(row.doctype, row.name, "ausfuehrung_ablauf", add_to_date(now_datetime(), minutes=-1))
 			frappe.db.commit()
 			self.jobs.clear()
@@ -392,6 +462,7 @@ class TestAutomaticProcessSteps(FrappeTestCase):
 			automatic.execute(*self.jobs[0])
 			self.assertTrue(export.call_args.kwargs["reconcile_only"])
 			self.assertEqual(export.call_args.kwargs["execution_key"], row.ausfuehrung_key)
+			self.assertEqual(export.call_args.kwargs["attempt_key"], row.ausfuehrung_effect_key)
 			self.assertEqual(self.task().ausfuehrungsstatus, automatic.FAILED)
 
 	def test_linked_creation_uses_the_checked_result_path(self):

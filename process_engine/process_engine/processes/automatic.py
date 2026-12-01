@@ -149,7 +149,7 @@ def _ready(engine, doc, row):
 
 
 def _released(engine, doc, row):
-	return _active(doc) and not engine.is_temporal_backend(doc) and enabled(engine, doc, row) and _ready(engine, doc, row)
+	return _active(doc) and not engine.is_temporal_backend(doc) and enabled(engine, doc, row) and engine._is_task_unlocked(doc, row)
 
 
 def _owns_claim(row, token):
@@ -163,7 +163,11 @@ def _dispatch(doctype, name, row_name, token, worker):
 		return None
 	frappe.set_user(row.ausfuehrung_actor or worker)
 	doc.check_permission("write")
-	if not _released(engine, doc, row):
+	handler = engine._get_task_handler(row)
+	ctx = engine.config.task_handler_context
+	released = _released(engine, doc, row)
+	ready, current_input = handler.capture_automatic_input(ctx, doc, row) if released else (False, None)
+	if not ready:
 		if row.ausfuehrung_ungeklaert:
 			_set_failure(engine, doc, row, _("Die Aufgabe ist nicht mehr freigegeben."), uncertain=True)
 		else:
@@ -172,9 +176,6 @@ def _dispatch(doctype, name, row_name, token, worker):
 				ausfuehrung_ablauf=None, ausfuehrung_input=None, ausfuehrung_effect_key=None)
 		frappe.db.commit()
 		return None
-	handler = engine._get_task_handler(row)
-	ctx = engine.config.task_handler_context
-	current_input = handler.automatic_input(ctx, doc, row)
 	if not row.ausfuehrung_ungeklaert:
 		_update(row, ausfuehrung_input=current_input, ausfuehrung_dispatch_am=now_datetime())
 	# The locked check and this commit serialize the decision to dispatch with
@@ -235,18 +236,20 @@ def _execution_key(doc, row):
 def _claim(engine, doc, row):
 	if not _active(doc) or engine.is_temporal_backend(doc) or not enabled(engine, doc, row) or not _eligible(row):
 		return False
-	recover = row.ausfuehrungsstatus == RUNNING or bool(row.ausfuehrung_ungeklaert)
-	if not recover and not _ready(engine, doc, row):
-		return False
+	expired = row.ausfuehrungsstatus == RUNNING
 	handler = engine._get_task_handler(row)
-	input_value = row.ausfuehrung_input
-	if input_value is None and not recover:
-		input_value = handler.automatic_input(engine.config.task_handler_context, doc, row)
+	possibly_dispatched = bool(row.ausfuehrung_ungeklaert or (expired and row.ausfuehrung_dispatch_am))
+	recover = handler.external_automatic_effect and possibly_dispatched
+	if not expired and not recover and not _ready(engine, doc, row):
+		return False
+	# A reservation without a dispatch commit never started an attempt.
+	attempts = (row.ausfuehrung_versuche or 0) + int(not expired or possibly_dispatched)
+	input_value = row.ausfuehrung_input if recover else None
 	_update(
 		row, ausfuehrungsstatus=RUNNING, ausfuehrung_am=now_datetime(),
 		ausfuehrung_ablauf=add_to_date(now_datetime(), seconds=LEASE_SECONDS),
 		ausfuehrung_faellig=None, ausfuehrung_key=row.ausfuehrung_key or _execution_key(doc, row),
-		ausfuehrung_versuche=(row.ausfuehrung_versuche or 0) + 1,
+		ausfuehrung_versuche=attempts,
 		ausfuehrung_ungeklaert=int(recover), ausfuehrung_token=uuid4().hex, ausfuehrung_input=input_value,
 		ausfuehrung_effect_key=row.ausfuehrung_effect_key if recover else uuid4().hex,
 		ausfuehrung_dispatch_am=row.ausfuehrung_dispatch_am if recover else None,
@@ -257,7 +260,10 @@ def _claim(engine, doc, row):
 def _expired_without_retry(engine, row):
 	if row.ausfuehrungsstatus != RUNNING or not _due(row.ausfuehrung_ablauf):
 		return False
-	if (row.ausfuehrung_versuche or 0) < MAX_ATTEMPTS:
+	if (
+		(row.ausfuehrung_versuche or 0) < MAX_ATTEMPTS
+		or not (row.ausfuehrung_dispatch_am or row.ausfuehrung_ungeklaert)
+	):
 		return False
 	# The last external attempt may have succeeded before the worker died.
 	# Permit one final reconciliation, fenced by the existing recovery flag.
@@ -296,12 +302,14 @@ def execute(doctype, name, row_name):
 				frappe.db.rollback()
 				return
 			doc.check_permission("write")
-			input_matches = handler.automatic_input(ctx, doc, row) == row.ausfuehrung_input
+			released = _released(engine, doc, row)
+			ready, current_input = handler.capture_automatic_input(ctx, doc, row) if released else (False, None)
+			input_matches = ready and current_input == row.ausfuehrung_input
 			local_snapshot_matches = external_dispatch or (
 				doc.modified == sent_doc.modified and doc.get("payload_json") == sent_doc.get("payload_json")
 			)
 			if (
-				_due(row.ausfuehrung_ablauf) or not _released(engine, doc, row) or not input_matches
+				_due(row.ausfuehrung_ablauf) or not input_matches
 				or not local_snapshot_matches
 			):
 				raise frappe.ValidationError(_("Der Prozessstand oder die Ausführungseingabe wurde während der Ausführung geändert."))
@@ -336,7 +344,11 @@ def _record_failure(doctype, name, row_name, token, error, external_effect_compl
 	if not _owns_claim(row, token):
 		frappe.db.rollback()
 		return
-	uncertain = external_effect_completed or (
+	dispatched_timeout = (
+		isinstance(error, JobTimeoutException) and row.ausfuehrung_dispatch_am
+		and engine._get_task_handler(row).external_automatic_effect
+	)
+	uncertain = external_effect_completed or dispatched_timeout or (
 		not isinstance(error, ConfirmedEffectFailure)
 		and (isinstance(error, UncertainEffect) or bool(row.ausfuehrung_ungeklaert))
 	)
@@ -347,7 +359,7 @@ def _record_failure(doctype, name, row_name, token, error, external_effect_compl
 def _set_failure(engine, doc, row, message, *, uncertain):
 	attempts = row.ausfuehrung_versuche or 0
 	# Inconclusive results can retry reconciliation within the same attempt budget.
-	next_attempt = add_to_date(now_datetime(), minutes=5 * 2 ** (attempts - 1)) if attempts < MAX_ATTEMPTS else None
+	next_attempt = add_to_date(now_datetime(), minutes=5 * 2 ** max(0, attempts - 1)) if attempts < MAX_ATTEMPTS else None
 	_update(
 		row, ausfuehrungsstatus=FAILED, ausfuehrung_am=now_datetime(), ausfuehrungsfehler=message,
 		ausfuehrung_faellig=next_attempt, ausfuehrung_ablauf=None, ausfuehrung_token=None,

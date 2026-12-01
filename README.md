@@ -72,8 +72,10 @@ fehlgeschlagen.
 
 Der Worker prüft die Instanz nach dem Claim erneut unter Sperre. Für einen
 neuen Versuch speichert er die wirksame Eingabe und den Freigabezeitpunkt
-in einem Commit. Dieser Commit ordnet die Ausführungsentscheidung gegenüber
-konkurrierenden Instanzänderungen. Die Sperre wird vor dem Effekt freigegeben.
+in einem Commit. Bei Paperless sperrt er dazu auch das gewählte Dateidetail.
+Dieser Commit ordnet die Ausführungsentscheidung gegenüber konkurrierenden
+Änderungen. Die Sperren werden vor dem Effekt freigegeben. Eine abgelaufene
+Reservierung ohne Freigabe-Commit darf regulär neu übernommen werden.
 Eine spätere Änderung kann die Ergebnisübernahme verhindern. Externe Wirkungen,
 die bereits ausgelöst sein können, werden weiterhin mit derselben
 Versuchskennung abgeglichen.

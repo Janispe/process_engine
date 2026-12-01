@@ -173,6 +173,10 @@ class BaseTaskHandler:
 	def automatic_input(self, context, doc, row):
 		return None
 
+	def capture_automatic_input(self, context, doc, row):
+		"""Return readiness and effective input at the locked dispatch or result gate."""
+		return self.can_auto_run(context, doc, row), self.automatic_input(context, doc, row)
+
 	def execute_automatic(self, context, doc, row, execution_key, reconcile):
 		raise NotImplementedError
 
@@ -383,13 +387,14 @@ class PaperlessExportTaskHandler(BaseTaskHandler):
 	supports_background_execution = True
 	external_automatic_effect = True
 
-	def _automatic_file(self, context, doc, row):
-		detail = ensure_file_detail(context, doc.name, row.name)
+	def _automatic_file(self, context, doc, row, *, lock=False):
+		detail = ensure_file_detail(context, doc.name, row.name, lock=lock)
 		field = extract_task_config(row).get("file_url_field")
 		return detail.file_url or (doc.payload(field) if field else None)
 
-	def automatic_input(self, context, doc, row):
-		return self._automatic_file(context, doc, row)
+	def capture_automatic_input(self, context, doc, row):
+		value = self._automatic_file(context, doc, row, lock=True)
+		return bool(value), value
 
 	def can_auto_run(self, context, doc, row):
 		return bool(self._automatic_file(context, doc, row))
@@ -402,7 +407,7 @@ class PaperlessExportTaskHandler(BaseTaskHandler):
 			execution_key=execution_key, attempt_key=row.ausfuehrung_effect_key, reconcile_only=reconcile)
 
 	def persist_automatic(self, context, doc, row, result):
-		detail = ensure_file_detail(context, doc.name, row.name)
+		detail = ensure_file_detail(context, doc.name, row.name, lock=True)
 		if detail.file_url and detail.file_url != row.ausfuehrung_input:
 			frappe.throw(_("Die Datei wurde während des Exports geändert."))
 		detail.file_url = row.ausfuehrung_input
@@ -1176,7 +1181,7 @@ class TaskHandlerRegistry:
 		return self._handlers.get(normalize_task_type(task_type), self._handlers[TASK_TYPE_MANUAL_CHECK])
 
 
-def ensure_file_detail(context: TaskHandlerContext, docname: str, aufgabe_row_name: str):
+def ensure_file_detail(context: TaskHandlerContext, docname: str, aufgabe_row_name: str, *, lock=False):
 	doctype = (context.file_detail_doctype or "").strip()
 	doctype_field = (context.file_detail_doctype_field or "").strip()
 	name_field = (context.file_detail_name_field or "").strip()
@@ -1186,10 +1191,10 @@ def ensure_file_detail(context: TaskHandlerContext, docname: str, aufgabe_row_na
 	name = frappe.db.get_value(
 		doctype,
 		{doctype_field: (context.runtime_doctype or "").strip(), name_field: docname, "aufgabe_row_name": aufgabe_row_name},
-		"name",
+		"name", for_update=lock,
 	)
 	if name:
-		return frappe.get_doc(doctype, name)
+		return frappe.get_doc(doctype, name, for_update=lock)
 
 	detail = frappe.get_doc(
 		{
