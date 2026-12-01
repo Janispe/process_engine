@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import frappe
 from redis.exceptions import RedisError
+from rq.timeouts import JobTimeoutException
 from frappe import _
 from frappe.utils import add_to_date, get_datetime, now_datetime
 
@@ -32,7 +33,7 @@ FIELDS = (
 	"ausfuehrungsstatus", "ausfuehrungsfehler", "ausfuehrung_am", "ausfuehrung_faellig",
 	"ausfuehrung_ablauf", "ausfuehrung_versuche", "ausfuehrung_generation", "ausfuehrung_key",
 	"ausfuehrung_actor", "ausfuehrung_ungeklaert", "ausfuehrung_token", "ausfuehrung_input",
-	"ausfuehrung_effect_key",
+	"ausfuehrung_effect_key", "ausfuehrung_dispatch_am",
 )
 
 
@@ -147,6 +148,42 @@ def _ready(engine, doc, row):
 	return engine._is_task_unlocked(doc, row) and handler.can_auto_run(engine.config.task_handler_context, doc, row)
 
 
+def _released(engine, doc, row):
+	return _active(doc) and not engine.is_temporal_backend(doc) and enabled(engine, doc, row) and _ready(engine, doc, row)
+
+
+def _owns_claim(row, token):
+	return row.ausfuehrungsstatus == RUNNING and row.ausfuehrung_token == token
+
+
+def _dispatch(doctype, name, row_name, token, worker):
+	engine, doc, row = _load(doctype, name, row_name, lock=True)
+	if not _owns_claim(row, token) or _due(row.ausfuehrung_ablauf):
+		frappe.db.rollback()
+		return None
+	frappe.set_user(row.ausfuehrung_actor or worker)
+	doc.check_permission("write")
+	if not _released(engine, doc, row):
+		if row.ausfuehrung_ungeklaert:
+			_set_failure(engine, doc, row, _("Die Aufgabe ist nicht mehr freigegeben."), uncertain=True)
+		else:
+			_update(row, ausfuehrungsstatus=WAITING, ausfuehrung_am=now_datetime(),
+				ausfuehrung_versuche=row.ausfuehrung_versuche - 1, ausfuehrung_token=None,
+				ausfuehrung_ablauf=None, ausfuehrung_input=None, ausfuehrung_effect_key=None)
+		frappe.db.commit()
+		return None
+	handler = engine._get_task_handler(row)
+	ctx = engine.config.task_handler_context
+	current_input = handler.automatic_input(ctx, doc, row)
+	if not row.ausfuehrung_ungeklaert:
+		_update(row, ausfuehrung_input=current_input, ausfuehrung_dispatch_am=now_datetime())
+	# The locked check and this commit serialize the decision to dispatch with
+	# instance saves. Subsequent edits may invalidate completion, while an
+	# authorized external request can already be in flight.
+	frappe.db.commit()
+	return doc, row, handler, ctx
+
+
 def enqueue_ready(engine, doc):
 	if not _active(doc):
 		return
@@ -170,7 +207,7 @@ def sweep():
 			engine = ProcessEngine.for_instance(doc) if doc.doctype == linked_create.INSTANCE else ProcessEngine.for_doctype(doc.doctype)
 			task = engine.get_task_row(doc, row.name)
 			if _active(doc) and enabled(engine, doc, task) and (
-				row.ausfuehrungsstatus == RUNNING or task.ausfuehrung_ungeklaert or _ready(engine, doc, task)
+				row.ausfuehrungsstatus == RUNNING or _ready(engine, doc, task)
 			):
 				_enqueue(row.parenttype, row.parent, row.name)
 		except (frappe.DoesNotExistError, frappe.ValidationError):
@@ -212,6 +249,7 @@ def _claim(engine, doc, row):
 		ausfuehrung_versuche=(row.ausfuehrung_versuche or 0) + 1,
 		ausfuehrung_ungeklaert=int(recover), ausfuehrung_token=uuid4().hex, ausfuehrung_input=input_value,
 		ausfuehrung_effect_key=row.ausfuehrung_effect_key if recover else uuid4().hex,
+		ausfuehrung_dispatch_am=row.ausfuehrung_dispatch_am if recover else None,
 	)
 	return True
 
@@ -243,18 +281,31 @@ def execute(doctype, name, row_name):
 	frappe.db.commit()
 	worker = frappe.session.user
 	external_effect_completed = False
+	external_dispatch = False
 	try:
-		frappe.set_user(row.ausfuehrung_actor or worker)
-		doc.check_permission("write")
-		handler = engine._get_task_handler(row)
-		ctx = engine.config.task_handler_context
+		dispatch = _dispatch(doctype, name, row_name, token, worker)
+		if dispatch is None:
+			return
+		sent_doc, sent_row, handler, ctx = dispatch
 		with linked_create.request_transaction():
-			data = handler.execute_automatic(ctx, doc, row, row.ausfuehrung_key, bool(row.ausfuehrung_ungeklaert))
-			external_effect_completed = handler.external_automatic_effect
+			external_dispatch = handler.external_automatic_effect
+			data = handler.execute_automatic(ctx, sent_doc, sent_row, sent_row.ausfuehrung_key, bool(sent_row.ausfuehrung_ungeklaert))
+			external_effect_completed = external_dispatch
 			engine, doc, row = _load(doctype, name, row_name, lock=True)
-			if row.ausfuehrungsstatus != RUNNING or row.ausfuehrung_token != token:
+			if not _owns_claim(row, token):
 				frappe.db.rollback()
 				return
+			doc.check_permission("write")
+			input_matches = handler.automatic_input(ctx, doc, row) == row.ausfuehrung_input
+			local_snapshot_matches = external_dispatch or (
+				doc.modified == sent_doc.modified and doc.get("payload_json") == sent_doc.get("payload_json")
+			)
+			if (
+				_due(row.ausfuehrung_ablauf) or not _released(engine, doc, row) or not input_matches
+				or not local_snapshot_matches
+			):
+				raise frappe.ValidationError(_("Der Prozessstand oder die Ausführungseingabe wurde während der Ausführung geändert."))
+
 			doc.flags.automatic_execution = True
 			row.ausfuehrungsstatus = DONE
 			row.ausfuehrung_am = now_datetime()
@@ -272,14 +323,17 @@ def execute(doctype, name, row_name):
 	except Exception as exc:
 		frappe.db.rollback()
 		frappe.set_user(worker)
-		_record_failure(doctype, name, row_name, token, exc, external_effect_completed)
+		_record_failure(
+			doctype, name, row_name, token, exc,
+			external_effect_completed or (external_dispatch and isinstance(exc, JobTimeoutException)),
+		)
 	finally:
 		frappe.set_user(worker)
 
 
 def _record_failure(doctype, name, row_name, token, error, external_effect_completed):
 	engine, doc, row = _load(doctype, name, row_name, lock=True)
-	if row.ausfuehrungsstatus != RUNNING or row.ausfuehrung_token != token:
+	if not _owns_claim(row, token):
 		frappe.db.rollback()
 		return
 	uncertain = external_effect_completed or (
@@ -306,7 +360,7 @@ def _set_failure(engine, doc, row, message, *, uncertain):
 
 def _notify(engine, doc, row):
 	step = engine.step_definition(doc, row)
-	role = step.get("standard_verantwortlich_rolle")
+	role = step.get("standard_verantwortlich_rolle") if step else None
 	if not role:
 		return
 	users = frappe.get_all("Has Role", filters={"role": role, "parenttype": "User"}, pluck="parent", distinct=True)
@@ -327,6 +381,7 @@ def retry(doctype, name, row_name):
 		_update(
 			row, ausfuehrungsstatus=WAITING, ausfuehrung_generation=(row.ausfuehrung_generation or 0) + 1,
 			ausfuehrung_key=None, ausfuehrung_input=None, ausfuehrung_effect_key=None, ausfuehrung_versuche=0,
+			ausfuehrung_dispatch_am=None,
 			ausfuehrung_actor=frappe.session.user, ausfuehrung_am=now_datetime(),
 		)
 	elif row.ausfuehrungsstatus == FAILED:

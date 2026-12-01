@@ -1,14 +1,16 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_to_date, now_datetime
+from rq.timeouts import JobTimeoutException
 
 from . import automatic
 from .engine import ProcessEngine, ProcessPluginRegistry
-from .task_registry import PaperlessExportTaskHandler, PythonActionTaskHandler
+from .task_registry import EmailDraftTaskHandler, PaperlessExportTaskHandler, PythonActionTaskHandler
 from .triggers import build_trigger_payload, get_triggers_for_source
 
 
@@ -148,6 +150,163 @@ class TestAutomaticProcessSteps(FrappeTestCase):
 			self.run_export()
 			self.assertEqual(export.call_count, 2)
 			self.assertNotEqual(self.task().ausfuehrung_key, first_key)
+
+	def _committed_change(self, action):
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+
+		def change():
+			frappe.init(site=site, sites_path=sites_path)
+			try:
+				frappe.connect()
+				frappe.db.sql("SET SESSION innodb_lock_wait_timeout = 3")
+				result = action()
+				frappe.db.commit()
+				return result
+			finally:
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=1) as pool:
+			return pool.submit(change).result(timeout=10)
+
+	def test_claim_does_not_dispatch_after_process_release_is_revoked(self):
+		instance = self.make_instance()
+		frappe.db.commit()
+		row = self.task()
+		derive = self.task("derive")
+		initial_payload = json.loads(instance.payload_json)
+		dispatch = automatic._dispatch
+		for change in ("condition", "predecessor", "finished"):
+			with self.subTest(change=change):
+				def revoke():
+					claim = frappe.db.get_value(row.doctype, row.name, [
+						"ausfuehrungsstatus", "ausfuehrung_dispatch_am",
+					], as_dict=True)
+					if change == "condition":
+						frappe.db.set_value(instance.doctype, instance.name, "payload_json",
+							json.dumps(initial_payload | {"derived_name": ""}))
+					elif change == "predecessor":
+						frappe.db.set_value(derive.doctype, derive.name, "erfuellt", 0)
+					else:
+						frappe.db.set_value(instance.doctype, instance.name, "status", "Abgeschlossen")
+					return claim
+
+				def before_dispatch(*args):
+					claim = self._committed_change(revoke)
+					self.assertEqual(claim.ausfuehrungsstatus, automatic.RUNNING)
+					self.assertIsNone(claim.ausfuehrung_dispatch_am)
+					return dispatch(*args)
+
+				with (
+					patch.object(automatic, "_dispatch", side_effect=before_dispatch),
+					patch.object(PaperlessExportTaskHandler, "_request_export") as export,
+				):
+					automatic.execute(instance.doctype, instance.name, row.name)
+					export.assert_not_called()
+				current = self.task()
+				self.assertEqual(current.ausfuehrungsstatus, automatic.WAITING)
+				self.assertIsNone(current.ausfuehrung_dispatch_am)
+				self.assertEqual(current.ausfuehrung_versuche, 0)
+				frappe.db.set_value(instance.doctype, instance.name, {
+					"payload_json": json.dumps(initial_payload), "status": "Entwurf",
+				})
+				frappe.db.set_value(derive.doctype, derive.name, "erfuellt", 1)
+				frappe.db.commit()
+
+	def test_committed_dispatch_orders_concurrent_edit_and_rejects_stale_result(self):
+		instance = self.make_instance()
+		frappe.db.commit()
+		row = self.task()
+		initial_payload = json.loads(instance.payload_json)
+		dispatch = automatic._dispatch
+		reconciled = {"link": "https://paperless.example/documents/5"}
+
+		def change_input_and_read_dispatch():
+			stored = frappe.db.get_value(row.doctype, row.name, [
+				"ausfuehrung_dispatch_am", "ausfuehrung_effect_key", "ausfuehrung_input",
+			], as_dict=True)
+			frappe.db.set_value(instance.doctype, instance.name, "payload_json",
+				json.dumps(initial_payload | {"attachment": "/private/files/changed.pdf"}))
+			return stored
+
+		def immediately_after_dispatch(*args):
+			approved = dispatch(*args)
+			stored = self._committed_change(change_input_and_read_dispatch)
+			self.assertTrue(stored.ausfuehrung_dispatch_am)
+			self.assertEqual(stored.ausfuehrung_effect_key, approved[1].ausfuehrung_effect_key)
+			self.assertEqual(stored.ausfuehrung_input, initial_payload["attachment"])
+			return approved
+
+		with (
+			patch.object(automatic, "_dispatch", side_effect=immediately_after_dispatch),
+			patch.object(PaperlessExportTaskHandler, "_request_export", return_value=reconciled) as export,
+		):
+			automatic.execute(instance.doctype, instance.name, row.name)
+			export.assert_called_once()
+			self.assertEqual(export.call_args.args[-1], initial_payload["attachment"])
+		failed = self.task()
+		self.assertEqual(failed.ausfuehrungsstatus, automatic.FAILED)
+		self.assertTrue(failed.ausfuehrung_ungeklaert)
+		self.assertFalse(failed.result_json)
+		self.assertEqual(instance.payload("attachment"), "/private/files/changed.pdf")
+
+		frappe.db.set_value(instance.doctype, instance.name, "payload_json", json.dumps(initial_payload))
+		automatic.retry(instance.doctype, instance.name, row.name)
+		frappe.db.commit()
+		with patch.object(PaperlessExportTaskHandler, "_request_export", return_value=reconciled) as export:
+			self.run_export()
+			self.assertTrue(export.call_args.kwargs["reconcile_only"])
+			self.assertEqual(export.call_args.kwargs["attempt_key"], failed.ausfuehrung_effect_key)
+		self.assertEqual(self.task().ausfuehrungsstatus, automatic.DONE)
+
+	def test_email_draft_is_not_persisted_for_a_superseded_recipient(self):
+		instance = self.make_instance(task_type="email_draft")
+		frappe.db.commit()
+		execute = EmailDraftTaskHandler.execute_automatic
+
+		def build_draft_then_change_recipient(handler, *args):
+			draft = execute(handler, *args)
+			self.assertEqual(draft["recipient"], "test@example.org")
+
+			def change():
+				payload = json.loads(frappe.db.get_value(instance.doctype, instance.name, "payload_json"))
+				payload["recipient"] = "new@example.org"
+				frappe.db.set_value(instance.doctype, instance.name, "payload_json", json.dumps(payload))
+
+			self._committed_change(change)
+			return draft
+
+		with patch.object(EmailDraftTaskHandler, "execute_automatic", build_draft_then_change_recipient):
+			self.run_export()
+		row = self.task()
+		self.assertEqual(row.ausfuehrungsstatus, automatic.FAILED)
+		self.assertFalse(row.ausfuehrung_ungeklaert)
+		self.assertFalse(frappe.db.exists("Prozess E-Mail Entwurf", {"prozess_instanz": instance.name}))
+		automatic.retry(instance.doctype, instance.name, row.name)
+		frappe.db.commit()
+		self.run_export()
+		self.assertEqual(self.task().ausfuehrungsstatus, automatic.DONE)
+		self.assertEqual(frappe.db.get_value("Prozess E-Mail Entwurf", {"prozess_instanz": instance.name}, "recipient"),
+			"new@example.org")
+
+	def test_rq_timeout_only_reconciles_the_original_attempt(self):
+		instance = self.make_instance()
+		frappe.db.commit()
+		with patch.object(PaperlessExportTaskHandler, "_request_export", side_effect=[
+			JobTimeoutException("Worker timeout while dispatching"),
+			{"link": "https://paperless.example/documents/6"},
+		]) as export:
+			self.run_export()
+			failed = self.task()
+			self.assertTrue(failed.ausfuehrung_ungeklaert)
+			automatic.retry(instance.doctype, instance.name, failed.name)
+			frappe.db.commit()
+			self.run_export()
+		first, second = [call.kwargs for call in export.call_args_list]
+		self.assertFalse(first["reconcile_only"])
+		self.assertTrue(second["reconcile_only"])
+		self.assertEqual(first["attempt_key"], second["attempt_key"])
+		self.assertEqual(first["execution_key"], second["execution_key"])
+		self.assertEqual(self.task().ausfuehrungsstatus, automatic.DONE)
 
 	def test_automatic_save_does_not_run_legacy_manual_exports(self):
 		instance = self.make_instance()

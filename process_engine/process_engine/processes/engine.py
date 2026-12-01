@@ -1123,49 +1123,57 @@ class ProcessEngine:
 		return self._task_condition(doc, row, "sichtbar_wenn")
 
 	def _is_task_unlocked(self, doc: Document, row) -> bool:
-		if not self._task_visible(doc, row) or not self._task_condition(doc, row, "freigabe_wenn"):
-			return False
+		step = self.step_definition(doc, row) if row.get("task_type") == TASK_TYPE_CREATE_LINKED_DOC else None
+		if step and (step.get("automatisch") or extract_task_config(step).get("allow_ai_proposals")):
+			version = frappe.get_cached_doc(self.config.process_version_doctype, doc.get(self.config.process_version_fieldname))
+			return linked_create.release_context(self, doc, row, version) is not None
 		rows = doc.get(self.config.task_fieldname) or []
-		by_key = {(getattr(r, "step_key", None) or "").strip(): r for r in rows if (getattr(r, "step_key", None) or "").strip()}
-		target = (getattr(row, "step_key", None) or "").strip()
-		if not target:
-			return True
+		by_key = {r.step_key.strip(): r for r in rows if (r.get("step_key") or "").strip()}
+		return self._task_release_context(doc, row, by_key, self._runtime_dependencies) is not None
 
-		visited: set[str] = set()
-		stack: list[str] = [target]
-		while stack:
-			node = stack.pop()
-			if node in visited:
-				continue
-			visited.add(node)
-			node_row = by_key.get(node)
-			if node_row is None:
-				continue
-			raw = (getattr(node_row, "depends_on_json", "") or "").strip()
-			try:
-				deps = json.loads(raw) if raw else []
-			except (ValueError, TypeError):
-				frappe.log_error(
-					title="Prozess: depends_on_json defekt",
-					message=f"Doc {doc.doctype} {doc.name}, Step {node}, raw={raw!r}",
-				)
-				return False
-			if not isinstance(deps, list):
-				return False
-			legacy_parent = (getattr(node_row, "parent_step_key", "") or "").strip()
-			if legacy_parent and legacy_parent not in deps:
-				deps = deps + [legacy_parent]
-			for d in deps:
-				d_stripped = (d or "").strip()
-				if not d_stripped:
+	def _runtime_dependencies(self, row):
+		raw = (row.get("depends_on_json") or "").strip()
+		try:
+			deps = json.loads(raw) if raw else []
+		except (ValueError, TypeError):
+			frappe.log_error(
+				title="Prozess: depends_on_json defekt",
+				message=f"Step {row.step_key}, raw={raw!r}",
+			)
+			return None
+		if not isinstance(deps, list) or any(dep is not None and not isinstance(dep, str) for dep in deps):
+			return None
+		return [key.strip() for key in [*deps, row.get("parent_step_key")] if key and key.strip()]
+
+	def _task_release_context(self, doc, row, by_key, dependencies, *, strict=False):
+		"""Collect completed visible predecessors. Hidden steps still lead to their ancestors."""
+		if not self._task_visible(doc, row) or not self._task_condition(doc, row, "freigabe_wenn"):
+			return None
+		target = (row.step_key or "").strip()
+		context = {}
+		if not target:
+			return context
+		pending = [row]
+		seen = {target}
+		while pending:
+			deps = dependencies(pending.pop())
+			if deps is None:
+				return None
+			for key in deps:
+				if key in seen:
 					continue
-				parent_row = by_key.get(d_stripped)
-				if parent_row is None:
+				seen.add(key)
+				parent = by_key.get(key)
+				if parent is None:
+					if strict:
+						return None
 					continue
-				if self._task_visible(doc, parent_row) and not bool(getattr(parent_row, "erfuellt", 0)):
-					return False
-				stack.append(d_stripped)
-		return True
+				if self._task_visible(doc, parent):
+					if not parent.erfuellt or (strict and parent.status != TODO_STATUS_ERLEDIGT):
+						return None
+					context[key] = [parent.name, parent.status, parent.erfuellt_von, str(parent.erfuellt_am or "")]
+				pending.append(parent)
+		return context
 
 	def _get_active_process_version(self, process_type: str | None) -> dict | None:
 		typ = (process_type or "").strip() or self.config.default_process_type

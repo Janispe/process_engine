@@ -8,7 +8,7 @@ from frappe import _
 
 from process_engine.process_engine.processes import BaseProcessDocument, ProcessEngine
 from process_engine.process_engine.processes import automatic
-from process_engine.process_engine.processes.linked_create import protect_result
+from process_engine.process_engine.processes.linked_create import ACTION, opted_config, protect_result
 from process_engine.process_engine.processes.instance_titles import build_instance_title
 
 
@@ -249,7 +249,11 @@ def _apply_action_gates(engine, doc, row, descriptor: dict, instance_lock_reason
 		return True, instance_lock_reason
 	if descriptor.get("ignore_lock"):
 		return False, ""
-	if (row.pflicht or automatic.enabled(engine, doc, row) or engine._has_release_condition(doc, row)) and not engine._is_task_unlocked(doc, row):
+	protected_create = descriptor.get("_dispatch") == ACTION and opted_config(doc, row)
+	if (
+		(row.pflicht or automatic.enabled(engine, doc, row) or engine._has_release_condition(doc, row) or protected_create)
+		and not engine._is_task_unlocked(doc, row)
+	):
 		return True, _("Vorgaenger noch nicht freigegeben.")
 	return False, ""
 

@@ -29,6 +29,7 @@
   "ausfuehrung_token",
   "ausfuehrung_input",
   "ausfuehrung_effect_key",
+  "ausfuehrung_dispatch_am",
   "pflicht",
   "erfuellt",
   "erfuellt_am",
@@ -38,6 +39,13 @@
   "todo"
  ],
  "fields": [
+  {
+   "fieldname": "ausfuehrung_dispatch_am",
+   "fieldtype": "Datetime",
+   "label": "Ausführung freigegeben am",
+   "read_only": 1,
+   "hidden": 1
+  },
   {
    "fieldname": "ausfuehrung_effect_key",
    "fieldtype": "Data",

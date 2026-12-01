@@ -224,7 +224,7 @@ def request_transaction():
 		active = False
 
 
-def _dependencies(version, rows, step_key):
+def release_context(engine, doc, row, version):
 	steps = {step.step_key: step for step in version.schritte}
 	producers = {}
 	deps = {key: set() for key in steps}
@@ -244,20 +244,20 @@ def _dependencies(version, rows, step_key):
 	if not version.schritt_io:
 		for edge in version.schritt_kanten:
 			deps[edge.step_key].add(edge.depends_on_step_key)
-	pending = list(deps[step_key])
-	seen = {step_key}
-	context = {}
-	while pending:
-		key = pending.pop()
-		if key in seen:
-			continue
-		seen.add(key)
-		row = rows.get(key)
-		if not row or not row.erfuellt or row.status != "Erledigt":
-			unavailable()
-		context[key] = [row.name, row.status, row.erfuellt_von, str(row.erfuellt_am or "")]
-		pending.extend(deps[key])
-	return sorted(inputs[step_key]), context
+	# Variant-excluded steps are never instantiated. Condition-hidden rows are
+	# still traversed, so visible transitive prerequisites remain mandatory.
+	variant = doc.get(engine.config.process_type_fieldname)
+	in_variant = {
+		key for key, step in steps.items()
+		if engine._step_visible(step.get("sichtbar_fuer_prozess_typ"), variant)
+	}
+	rows = {task.step_key: task for task in doc.aufgaben}
+	if row.step_key not in in_variant or len(rows) != len(doc.aufgaben):
+		return None
+	predecessors = engine._task_release_context(
+		doc, row, rows, lambda task: deps[task.step_key] & in_variant, strict=True,
+	)
+	return (sorted(inputs[row.step_key]), predecessors) if predecessors is not None else None
 
 
 @dataclass(frozen=True)
@@ -345,18 +345,10 @@ def resolve(doc, row, *, automatic=False):
 	output = config["store_in_payload_field"]
 	if row.status not in {"Offen", "In Arbeit"} or row.erfuellt or (not automatic and (row.result_json or payload.get(output) not in (None, ""))):
 		unavailable()
-	rows = {task.step_key: task for task in doc.aufgaben}
-	if len(rows) != len(doc.aufgaben):
+	release = release_context(engine, doc, row, version)
+	if release is None:
 		unavailable()
-	if automatic:
-		if not engine._is_task_unlocked(doc, row):
-			unavailable()
-		input_keys = {port.target for port in version.schritt_io if port.step_key == row.step_key and port.kind == "payload_input"}
-		predecessors = {}
-	else:
-		if not engine._task_visible(doc, row) or not engine._task_condition(doc, row, "freigabe_wenn"):
-			unavailable()
-		input_keys, predecessors = _dependencies(version, rows, row.step_key)
+	input_keys, predecessors = release
 	specs = {spec.fieldname: spec for spec in version.payload_field_specs}
 	fixed = {}
 	for key, field in fields.items():

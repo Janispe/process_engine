@@ -70,6 +70,14 @@ Bei `reconcile=True` gleichen sie den früheren Versuch ab. Eine belegte
 Fehlverarbeitung melden sie mit `ConfirmedEffectFailure` als sicher
 fehlgeschlagen.
 
+Der Worker prüft die Instanz nach dem Claim erneut unter Sperre. Für einen
+neuen Versuch speichert er die wirksame Eingabe und den Freigabezeitpunkt
+in einem Commit. Dieser Commit ordnet die Ausführungsentscheidung gegenüber
+konkurrierenden Instanzänderungen. Die Sperre wird vor dem Effekt freigegeben.
+Eine spätere Änderung kann die Ergebnisübernahme verhindern. Externe Wirkungen,
+die bereits ausgelöst sein können, werden weiterhin mit derselben
+Versuchskennung abgeglichen.
+
 Die Aufgabe zeigt den separaten Ausführungsstatus, Zeitpunkt und Fehlertext.
 Der Aufräumjob prüft alle fünf Minuten wartende Aufgaben, versäumte Jobs und
 abgelaufene Beanspruchungen. Die automatische Ausführung hat drei Versuche.

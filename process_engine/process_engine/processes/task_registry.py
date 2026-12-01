@@ -357,14 +357,17 @@ class EmailDraftTaskHandler(BaseTaskHandler):
 		if any(not isinstance(config.get(key), str) or not config[key].strip() for key in ("recipient_field", "subject", "body")):
 			frappe.throw(_("Automatische E-Mail-Entwürfe benötigen Empfängerfeld, Betreff und Nachricht."))
 
+	def automatic_input(self, context, doc, row):
+		return doc.payload(extract_task_config(row).get("recipient_field"))
+
 	def can_auto_run(self, context, doc, row):
-		return bool(doc.payload(extract_task_config(row).get("recipient_field")))
+		return bool(self.automatic_input(context, doc, row))
 
 	def execute_automatic(self, context, doc, row, execution_key, reconcile):
 		from frappe.utils import validate_email_address
 
 		config = extract_task_config(row)
-		recipient = validate_email_address(doc.payload(config["recipient_field"]), throw=True)
+		recipient = validate_email_address(row.ausfuehrung_input, throw=True)
 		return {"recipient": recipient, "subject": config["subject"], "body": config["body"]}
 
 	def persist_automatic(self, context, doc, row, result):
@@ -389,7 +392,7 @@ class PaperlessExportTaskHandler(BaseTaskHandler):
 		return self._automatic_file(context, doc, row)
 
 	def can_auto_run(self, context, doc, row):
-		return bool(row.ausfuehrung_input or self._automatic_file(context, doc, row))
+		return bool(self._automatic_file(context, doc, row))
 
 	def declared_inputs(self, config):
 		return [config["file_url_field"]] if config.get("file_url_field") else []
