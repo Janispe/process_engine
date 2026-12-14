@@ -6,6 +6,7 @@ from typing import Callable, Any
 
 import frappe
 from frappe import _
+from . import conditions
 from frappe.model.document import Document
 from frappe.utils import add_days, get_datetime, getdate, now_datetime, today
 
@@ -77,6 +78,7 @@ class ProcessTrigger:
 	# "path" -> path_resolver.resolve_path(source_doctype, source_name, path) (virtuell-bewusst);
 	# "fixed" -> value; "manual"/"none" -> Feld bleibt leer (User fuellt es im neuen Formular).
 	input_mapping: dict | None = None
+	visibility_condition: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -257,17 +259,22 @@ def get_runtime_config_for_typ(prozess_typ_name: str) -> ProcessRuntimeConfig | 
 	tag_builder_key = (typ.get("tag_builder_plugin_key") or "").strip()
 	tag_builder_fn = ProcessPluginRegistry._tag_builders.get(tag_builder_key) if tag_builder_key else None
 
-	triggers = tuple(
-		ProcessTrigger(
+	triggers = []
+	for t in typ.triggers or []:
+		try:
+			condition = conditions.parse(t.get("visibility_when"))
+		except ValueError:
+			# Invalid legacy rows are reported by the migration. Disable only this trigger.
+			continue
+		triggers.append(ProcessTrigger(
 			key=(t.key or "").strip(),
 			source_doctype=(t.source_doctype or "").strip(),
 			button_label=(t.button_label or "").strip(),
 			button_group=(t.button_group or "Workflow").strip() or "Workflow",
 			payload_builder=_make_jinja_payload_builder(t.payload_template or ""),
 			input_mapping=_parse_trigger_input_mapping(t.get("input_mapping_json")),
-		)
-		for t in (typ.triggers or [])
-	)
+			visibility_condition=condition if condition[1] else None,
+		))
 
 	return ProcessRuntimeConfig(
 		doctype="Prozess Instanz",
@@ -291,7 +298,7 @@ def get_runtime_config_for_typ(prozess_typ_name: str) -> ProcessRuntimeConfig | 
 		validators=validators,
 		update_hooks=update_hooks,
 		completion_blockers=completion_blockers,
-		triggers=triggers,
+		triggers=tuple(triggers),
 		process_typ_filter=prozess_typ_name,
 	)
 
@@ -369,7 +376,7 @@ class ProcessEngine:
 		self._validate_version_lock(doc)
 		for fn in self.config.validators:
 			fn(doc)
-		self._sync_tasks_with_todos(doc)
+		self._read_todo_statuses(doc)
 		for fn in self.config.update_hooks:
 			fn(doc)
 		self._validate_bypass_fields(doc)
@@ -378,6 +385,9 @@ class ProcessEngine:
 		self._run_auto_steps(doc)
 		self._sync_task_fulfillment_state(doc)
 		self._sync_runtime_timestamps(doc)
+		# Hooks and fulfillment checks can change both conditions and predecessors.
+		for row in doc.get(self.config.task_fieldname) or []:
+			self._sync_todo_from_row(doc, row)
 		if (doc.get(self.config.status_fieldname) or "").strip() in {STATUS_ABGESCHLOSSEN, STATUS_ABGESCHLOSSEN_BYPASS}:
 			self.validate_completion(doc)
 
@@ -479,6 +489,7 @@ class ProcessEngine:
 		doc = frappe.get_doc(self.config.doctype, docname)
 		doc.check_permission("read")
 		row = self.get_task_row(doc, row_name)
+		self._require_task_unlocked(doc, row, "detail")
 		handler = self._get_task_handler(row)
 		handler.seed_detail(self.config.task_handler_context, doc, row, extract_task_config(row))
 		return handler.get_detail_ref(self.config.task_handler_context, doc, row)
@@ -493,6 +504,7 @@ class ProcessEngine:
 				payload_json=json.dumps({"row_name": row_name}, ensure_ascii=True),
 			)
 		row = self.get_task_row(doc, row_name)
+		self._require_task_unlocked(doc, row, ACTION_EXPORT_FILE_TASK)
 		if normalize_task_type(getattr(row, "task_type", None)) != TASK_TYPE_PAPERLESS_EXPORT:
 			frappe.throw(_("Diese Aufgabe ist kein paperless_export Typ."))
 		try:
@@ -528,6 +540,7 @@ class ProcessEngine:
 				payload_json=json.dumps({"row_name": row_name}, ensure_ascii=True),
 			)
 		row = self.get_task_row(doc, row_name)
+		self._require_task_unlocked(doc, row, ACTION_GENERATE_PRINT_TASK)
 		if normalize_task_type(getattr(row, "task_type", None)) != TASK_TYPE_PRINT_DOCUMENT:
 			frappe.throw(_("Diese Aufgabe ist kein print_document Typ."))
 		res = self._get_task_handler(row).generate_pdf(self.config.task_handler_context, doc, row)
@@ -544,6 +557,7 @@ class ProcessEngine:
 				payload_json=json.dumps({"row_name": row_name, "confirmed": int(confirmed or 0)}, ensure_ascii=True),
 			)
 		row = self.get_task_row(doc, row_name)
+		self._require_task_unlocked(doc, row, ACTION_CONFIRM_PRINT_TASK)
 		if normalize_task_type(getattr(row, "task_type", None)) != TASK_TYPE_PRINT_DOCUMENT:
 			frappe.throw(_("Diese Aufgabe ist kein print_document Typ."))
 		res = self._get_task_handler(row).confirm_filed(self.config.task_handler_context, doc, row, confirmed)
@@ -553,7 +567,7 @@ class ProcessEngine:
 	def trigger_paperless_export_for_files(self, doc: Document) -> dict:
 		result = {}
 		for row in doc.get(self.config.task_fieldname) or []:
-			if not row.pflicht:
+			if not row.pflicht or not self._is_task_unlocked(doc, row):
 				continue
 			if normalize_task_type(getattr(row, "task_type", None)) != TASK_TYPE_PAPERLESS_EXPORT:
 				continue
@@ -598,7 +612,9 @@ class ProcessEngine:
 			target_status = (payload.get("status") or "Offen").strip()
 			if target_status not in {"Offen", "In Arbeit", "Erledigt"}:
 				frappe.throw(f"Ungueltiger Aufgabenstatus: {target_status}")
-			if target_status == TODO_STATUS_ERLEDIGT and not self._is_task_unlocked(doc, row):
+			if not self._conditions_allow(doc, row) or (
+				target_status != TODO_STATUS_OFFEN and not self._is_task_unlocked(doc, row)
+			):
 				frappe.throw(_("Aufgabe ist noch nicht freigegeben."))
 			row.status = target_status
 			doc.save(ignore_permissions=True)
@@ -718,7 +734,7 @@ class ProcessEngine:
 		Schuetzt alle side-effect Task-Actions (export/generate/confirm/run/create_linked)
 		vor Aufrufen via API/Temporal/stale UI vor offenen DAG-Vorgaengern. Status-
 		Umschalter haben ihren eigenen Guard im set_task_status-Branch."""
-		if row.pflicht and not self._is_task_unlocked(doc, row):
+		if not self._is_task_unlocked(doc, row):
 			frappe.throw(_("Aufgabe ist noch nicht freigegeben (Aktion '{0}').").format(action))
 
 	def _task_filled_payload_fields(self, doc: Document) -> set[str]:
@@ -770,22 +786,32 @@ class ProcessEngine:
 		if before_typ and current_typ and before_typ != current_typ:
 			frappe.throw(_("Prozess-Typ darf bei bestehenden Prozessdokumenten nicht geaendert werden."))
 
-	def _sync_tasks_with_todos(self, doc: Document) -> None:
+	def _read_todo_statuses(self, doc: Document) -> None:
 		for row in doc.get(self.config.task_fieldname) or []:
 			todo_name = (row.todo or "").strip()
-			if todo_name:
+			if todo_name and self._is_task_unlocked(doc, row):
 				todo_status = frappe.db.get_value("ToDo", todo_name, "status")
 				if todo_status == "Closed" and row.status != TODO_STATUS_ERLEDIGT:
 					row.status = TODO_STATUS_ERLEDIGT
 				elif todo_status in {"Open", "Cancelled", None} and row.status == TODO_STATUS_ERLEDIGT:
 					row.status = TODO_STATUS_OFFEN
-			self._sync_todo_from_row(doc, row)
 
 	def _sync_todo_from_row(self, doc: Document, row) -> None:
-		if not doc.name or not row.verantwortlich:
+		if not doc.name:
 			return
 		todo_name = (row.todo or "").strip()
 		todo_doc = frappe.get_doc("ToDo", todo_name) if todo_name and frappe.db.exists("ToDo", todo_name) else None
+		if not self._is_task_unlocked(doc, row):
+			if (
+				todo_doc and todo_doc.status == "Open"
+				and todo_doc.reference_type == doc.doctype and todo_doc.reference_name == doc.name
+			):
+				todo_doc.status = "Cancelled"
+				todo_doc.save(ignore_permissions=True)
+				row.todo = None
+			return
+		if not row.verantwortlich:
+			return
 		if not todo_doc:
 			todo_doc = frappe.get_doc(
 				{
@@ -847,7 +873,7 @@ class ProcessEngine:
 		if doc.is_new() and not frappe.db.exists(doc.doctype, doc.name):
 			return
 		for row in doc.get(self.config.task_fieldname) or []:
-			if not row.name:
+			if not row.name or not self._task_visible(doc, row):
 				continue
 			self._get_task_handler(row).seed_detail(self.config.task_handler_context, doc, row, extract_task_config(row))
 
@@ -861,6 +887,8 @@ class ProcessEngine:
 		if doc.is_new() and not frappe.db.exists(doc.doctype, doc.name):
 			return
 		for row in doc.get(self.config.task_fieldname) or []:
+			if not self._task_visible(doc, row):
+				continue
 			handler = self._get_task_handler(row)
 			res = handler.is_fulfilled(self.config.task_handler_context, doc, row)
 			fulfilled = bool(res.fulfilled)
@@ -939,6 +967,11 @@ class ProcessEngine:
 		if not rows:
 			blockers.append(_("Keine Aufgaben konfiguriert. Bitte Prozessversion pruefen."))
 		for row in rows:
+			visible = self._task_condition(doc, row, "sichtbar_wenn")
+			if visible is None:
+				blockers.append(_("Ungültige Sichtbarkeitsbedingung: {0}").format(row.aufgabe))
+			if not visible:
+				continue
 			if row.pflicht and (row.status or "").strip() != TODO_STATUS_ERLEDIGT:
 				blockers.append(_("Pflichtaufgabe offen: {0}").format(row.aufgabe))
 			res = self._get_task_handler(row).is_fulfilled(self.config.task_handler_context, doc, row)
@@ -982,7 +1015,37 @@ class ProcessEngine:
 				blockers.append(_("Pflichtfeld fehlt im Payload: {0}").format(s.label or fn))
 		return blockers
 
+	def step_definition(self, doc, row):
+		version_name = doc.get(self.config.process_version_fieldname)
+		if not version_name or not getattr(row, "step_key", None):
+			return None
+		try:
+			version = frappe.get_cached_doc(self.config.process_version_doctype, version_name)
+		except frappe.DoesNotExistError:
+			return None
+		return next((step for step in version.get("schritte") or [] if (step.step_key or "").strip() == row.step_key.strip()), None)
+
+	def _task_condition(self, doc, row, field):
+		step = self.step_definition(doc, row)
+		raw = step.get(field) if step else None
+		if not raw:
+			return True
+		try:
+			condition = conditions.parse(raw)
+		except ValueError:
+			# Invalid legacy visibility must not silently waive a mandatory task.
+			return None
+		return conditions.matches(condition, conditions.document_values(doc), conditions.process_payload(doc))
+
+	def _task_visible(self, doc, row):
+		return self._task_condition(doc, row, "sichtbar_wenn") is True
+
+	def _conditions_allow(self, doc, row):
+		return self._task_visible(doc, row) and self._task_condition(doc, row, "freigabe_wenn") is True
+
 	def _is_task_unlocked(self, doc: Document, row) -> bool:
+		if not self._conditions_allow(doc, row):
+			return False
 		rows = doc.get(self.config.task_fieldname) or []
 		by_key = {(getattr(r, "step_key", None) or "").strip(): r for r in rows if (getattr(r, "step_key", None) or "").strip()}
 		target = (getattr(row, "step_key", None) or "").strip()
@@ -1020,7 +1083,8 @@ class ProcessEngine:
 				parent_row = by_key.get(d_stripped)
 				if parent_row is None:
 					continue
-				if not bool(getattr(parent_row, "erfuellt", 0)):
+				visible = self._task_condition(doc, parent_row, "sichtbar_wenn")
+				if visible is None or (visible and not getattr(parent_row, "erfuellt", 0)):
 					return False
 				stack.append(d_stripped)
 		return True

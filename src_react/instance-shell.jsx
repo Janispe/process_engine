@@ -175,6 +175,11 @@ export function InstanceApp(props) {
 
   // Complete handler: optimistically apply, then let bridge persist.
   const handleComplete = useCallback(async (stepKey, data = {}) => {
+    // The Frappe bridge reloads the document with server-evaluated conditions.
+    if (helpers?.frm && onCompleteStep) {
+      await onCompleteStep(stepKey, data);
+      return;
+    }
     // Optimistic local update — bridge can overwrite with canonical state if it
     // returns one.
     let newStatus = statusMap, newPayload = payload, newEvents = instance.events || [];
@@ -236,7 +241,7 @@ export function InstanceApp(props) {
         console.error("onCompleteStep failed:", err);
       }
     }
-  }, [statusMap, payload, instance, version, onCompleteStep]);
+  }, [statusMap, payload, instance, version, onCompleteStep, helpers]);
 
   const layoutClass =
     layout === "tasks-first" ? "layout-tasks" :
