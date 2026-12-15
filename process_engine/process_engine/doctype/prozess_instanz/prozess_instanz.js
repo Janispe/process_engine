@@ -125,6 +125,7 @@ async function _pe_render_instance_view(frm) {
 		rowByStep[sk] = row;
 		statusMap[sk] = {
 			status: _pe_status_token(row, unlocked[row.name]),
+			locked: !unlocked[row.name],
 			faelligkeit_am: row.faellig_am || null,
 			erledigt_am: row.erfuellt_am || null,
 			kommentar: "",
