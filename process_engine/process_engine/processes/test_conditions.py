@@ -7,7 +7,7 @@ import frappe
 
 from ..doctype.prozess_instanz.prozess_instanz import get_task_runtime_actions
 from ..patches.post_model_sync import validate_existing_conditions
-from . import triggers
+from . import task_registry, triggers
 from .engine import ProcessEngine, ProcessRuntimeConfig, ProcessTrigger
 
 from .conditions import matches, parse
@@ -145,6 +145,44 @@ class TestConditionRuntime(unittest.TestCase):
 			mapping[field]["value"] = high
 			self.assertTrue(triggers.get_triggers_for_source(source, doc.name))
 			self.assertEqual(triggers.build_trigger_payload(f"{source}::start", doc.name), {field: high})
+
+	def test_prefilled_predecessor_requires_release_through_hidden_step(self):
+		engine = ProcessEngine(ProcessRuntimeConfig("Device", "Prozess Version", "Prozess Schritt", "Device"))
+		first = frappe._dict(step_key="record", task_type="create_linked_doc")
+		hidden = frappe._dict(step_key="inspect", parent_step_key="record")
+		last = frappe._dict(step_key="dispatch", depends_on_json='["inspect"]', verantwortlich="tester@example.org")
+		doc = frappe._dict(
+			name="device-1", doctype="Device", prozess_version="v1", approved=0, is_new=lambda: False,
+			aufgaben=[first, hidden, last], payload_json='{"record_id":"record-1"}',
+		)
+		doc.payload = lambda field: json.loads(doc.payload_json).get(field)
+		step = frappe._dict(step_key="record", freigabe_wenn=rule("doc.approved", "==", 1))
+		version = frappe._dict(schritte=[
+			step, frappe._dict(step_key="inspect", sichtbar_wenn=rule("doc.inspect", "==", 1)),
+		])
+		linked = task_registry.CreateLinkedDocTaskHandler()
+		followup = Mock(is_auto=True)
+		followup.is_fulfilled.return_value = frappe._dict(fulfilled=False)
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=version),
+			patch.object(task_registry, "extract_task_config", return_value={"store_in_payload_field": "record_id"}),
+			patch.object(engine, "_get_task_handler", side_effect=lambda row: linked if row is first else followup),
+			patch.object(frappe, "get_doc") as get_doc,
+		):
+			engine._sync_task_fulfillment_state(doc)
+			self.assertEqual(first.erfuellt, 1)
+			self.assertFalse(engine._is_task_unlocked(doc, last))
+			engine._sync_todo_from_row(doc, last)
+			get_doc.assert_not_called()
+			engine._run_auto_steps(doc)
+			followup.run_action.assert_not_called()
+
+			doc.approved = 1
+			self.assertTrue(engine._is_task_unlocked(doc, last))
+			engine._sync_todo_from_row(doc, last)
+			get_doc.return_value.insert.assert_called_once()
+			step.freigabe_wenn = "{"
+			self.assertFalse(engine._is_task_unlocked(doc, last))
 
 	def test_migration_reports_all_invalid_fields(self):
 		step = frappe._dict(parent="v1", idx=1, name="a", sichtbar_wenn="{", freigabe_wenn="{}")

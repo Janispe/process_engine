@@ -1084,7 +1084,12 @@ class ProcessEngine:
 				if parent_row is None:
 					continue
 				visible = self._task_condition(doc, parent_row, "sichtbar_wenn")
-				if visible is None or (visible and not getattr(parent_row, "erfuellt", 0)):
+				if visible is None:
+					return False
+				if visible and (
+					not getattr(parent_row, "erfuellt", 0)
+					or self._task_condition(doc, parent_row, "freigabe_wenn") is not True
+				):
 					return False
 				stack.append(d_stripped)
 		return True
