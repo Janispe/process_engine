@@ -36,6 +36,7 @@ from process_engine.process_engine.processes.task_registry import (
 	TaskHandlerRegistry,
 	extract_task_config,
 	normalize_task_type,
+	step_handler_key,
 )
 
 STATUS_ABGESCHLOSSEN = "Abgeschlossen"
@@ -210,6 +211,10 @@ def _parse_trigger_input_mapping(raw) -> dict | None:
 	return data if isinstance(data, dict) else None
 
 
+class MissingProcessPlugin(frappe.ValidationError):
+	pass
+
+
 def get_runtime_config_for_typ(prozess_typ_name: str) -> ProcessRuntimeConfig | None:
 	"""Baut zur Laufzeit eine ProcessRuntimeConfig aus einem Prozess Typ-Doc.
 	Plugins werden aus ProcessPluginRegistry aufgeloest (Code-defined).
@@ -232,32 +237,30 @@ def get_runtime_config_for_typ(prozess_typ_name: str) -> ProcessRuntimeConfig | 
 	if not bool(typ.is_active):
 		return None
 
-	def lookup(plugin_refs, registry: dict, kind: str):
-		keys = [(r.plugin_key or "").strip() for r in (plugin_refs or [])]
-		keys = [k for k in keys if k]
-		missing = [k for k in keys if k not in registry]
-		if missing:
-			frappe.log_error(
-				title=f"Prozess Typ {prozess_typ_name}: {kind}-Plugin(s) nicht registriert",
-				message=f"Missing: {missing}",
+	def require(key, registry, kind):
+		if registry.get(key) is None:
+			frappe.throw(
+				_("Prozess Typ {0}: {1} nicht registriert: {2}").format(prozess_typ_name, kind, key),
+				exc=MissingProcessPlugin,
 			)
-		return tuple(registry[k] for k in keys if k in registry)
+		return registry[key]
+
+	def lookup(plugin_refs, registry, kind):
+		keys = ((r.plugin_key or "").strip() for r in plugin_refs or [])
+		return {key: require(key, registry, kind) for key in keys if key}
 
 	validators = lookup(typ.validators, ProcessPluginRegistry._validators, "validator")
 	update_hooks = lookup(typ.update_hooks, ProcessPluginRegistry._update_hooks, "update_hook")
 	completion_blockers = lookup(
 		typ.completion_blockers, ProcessPluginRegistry._completion_blockers, "completion_blocker"
 	)
-	custom_handlers_dict = {}
-	for r in typ.custom_task_handlers or []:
-		k = (r.plugin_key or "").strip()
-		if k and k in ProcessPluginRegistry._custom_handlers:
-			custom_handlers_dict[k] = ProcessPluginRegistry._custom_handlers[k]
-
-	# Tag-Builder (single, optional) — per Prozess Typ. Default = None faellt
-	# auf _default_tag_builder in PaperlessExportTaskHandler/PrintDocumentTaskHandler.
+	custom_handlers_dict = lookup(
+		typ.custom_task_handlers, ProcessPluginRegistry._custom_handlers, "custom_handler"
+	)
 	tag_builder_key = (typ.get("tag_builder_plugin_key") or "").strip()
-	tag_builder_fn = ProcessPluginRegistry._tag_builders.get(tag_builder_key) if tag_builder_key else None
+	tag_builder_fn = (
+		require(tag_builder_key, ProcessPluginRegistry._tag_builders, "tag_builder") if tag_builder_key else None
+	)
 
 	triggers = []
 	for t in typ.triggers or []:
@@ -295,9 +298,9 @@ def get_runtime_config_for_typ(prozess_typ_name: str) -> ProcessRuntimeConfig | 
 			tag_builder=tag_builder_fn,
 			custom_handlers=custom_handlers_dict,
 		),
-		validators=validators,
-		update_hooks=update_hooks,
-		completion_blockers=completion_blockers,
+		validators=tuple(validators.values()),
+		update_hooks=tuple(update_hooks.values()),
+		completion_blockers=tuple(completion_blockers.values()),
 		triggers=tuple(triggers),
 		process_typ_filter=prozess_typ_name,
 	)
@@ -353,7 +356,10 @@ class ProcessEngine:
 		config = get_runtime_config_for_typ(prozess_typ)
 		if not config:
 			frappe.throw(_("Prozess Typ '{0}' existiert nicht oder ist inaktiv.").format(prozess_typ))
-		return cls(config)
+		engine = cls(config)
+		if doc.get(config.process_version_fieldname):
+			engine._validate_selected_process_version(doc)
+		return engine
 
 	@classmethod
 	def for_doctype_and_docname(cls, doctype: str, docname: str) -> "ProcessEngine":
@@ -735,6 +741,7 @@ class ProcessEngine:
 			self.config.process_version_label_fieldname,
 			(version.get("version_key") or version.get("titel") or "").strip(),
 		)
+		self._validate_selected_process_version(doc)
 		self._seed_tasks_from_process_version(doc)
 
 	def _require_task_unlocked(self, doc: Document, row, action: str) -> None:
@@ -1131,11 +1138,8 @@ class ProcessEngine:
 		candidates = frappe.get_all(self.config.process_version_doctype, filters=filters, fields=fields, order_by="modified desc")
 		usable: list[dict] = []
 		for row in candidates or []:
-			if row.get("gueltig_ab") and getdate(row.get("gueltig_ab")) > today_dt:
-				continue
-			if row.get("gueltig_bis") and getdate(row.get("gueltig_bis")) < today_dt:
-				continue
-			usable.append(row)
+			if self._valid_on(row, today_dt):
+				usable.append(row)
 		if not usable:
 			return None
 		def _sort_key(row: dict) -> tuple:
@@ -1150,24 +1154,51 @@ class ProcessEngine:
 		usable.sort(key=_sort_key, reverse=True)
 		return usable[0]
 
+	@staticmethod
+	def _valid_on(version, day):
+		return (
+			(not version.get("gueltig_ab") or getdate(version.get("gueltig_ab")) <= day)
+			and (not version.get("gueltig_bis") or getdate(version.get("gueltig_bis")) >= day)
+		)
+
 	def _validate_selected_process_version(self, doc: Document) -> None:
 		version_name = (doc.get(self.config.process_version_fieldname) or "").strip()
 		if not version_name:
 			return
-		if not frappe.db.exists(self.config.process_version_doctype, version_name):
-			frappe.throw(_("Prozessversion wurde nicht gefunden: {0}").format(version_name))
-		runtime_field = (self.config.process_version_runtime_fieldname or "").strip()
-		if not runtime_field:
-			return
-		runtime_doctype = (
-			frappe.db.get_value(self.config.process_version_doctype, version_name, runtime_field) or ""
-		).strip()
-		if runtime_doctype and runtime_doctype != self.config.doctype:
-			frappe.throw(
-				_("Prozessversion {0} gehoert zu {1}, nicht zu {2}.").format(
-					version_name, runtime_doctype, self.config.doctype
-				)
+		version = frappe.get_cached_doc(self.config.process_version_doctype, version_name)
+		runtime_field = self.config.process_version_runtime_fieldname
+		if runtime_field and version.get(runtime_field) != self.config.doctype:
+			frappe.throw(_("Falscher Runtime Doctype für Prozessversion {0}.").format(version_name))
+		typ = self.config.process_typ_filter
+		if typ and version.get("prozess_typ") != typ:
+			frappe.throw(_("Prozessversion {0} gehört nicht zu {1}.").format(version_name, typ))
+		type_field = self.config.process_version_type_fieldname
+		process_type = doc.get(self.config.process_type_fieldname) or self.config.default_process_type
+		if type_field and version.get(type_field) not in (process_type, self.config.both_process_type):
+			frappe.throw(_("Falscher Prozesstyp für Prozessversion {0}.").format(version_name))
+		if doc.is_new() and (not version.is_active or not self._valid_on(version, getdate(today()))):
+			frappe.throw(_("Prozessversion {0} ist nicht aktiv oder nicht gültig.").format(version_name))
+		steps = {}
+		for step in version.get("schritte") or []:
+			task_type = normalize_task_type(step.task_type)
+			key = step_handler_key(step)
+			handler = self.config.task_handler_registry.get_handler(
+				handler_key=key, task_type=task_type, context=self.config.task_handler_context
 			)
+			steps[(step.step_key or "").strip()] = (task_type, key or task_type, handler)
+		for row in doc.get(self.config.task_fieldname) or []:
+			expected = steps.get((row.step_key or "").strip())
+			if expected is None:
+				frappe.throw(_("Aufgabe ohne gültigen Versionsschritt: {0}").format(row.step_key))
+			task_type, key, handler = expected
+			# Older rows store the default type as a key. Accept that spelling
+			# only when it still resolves to the same handler in this context.
+			if (
+				(row.task_type or "").strip() != task_type
+				or ((row.handler_key or "").strip() or task_type) != key
+				or self._get_task_handler(row) is not handler
+			):
+				frappe.throw(_("Abweichender Aufgabentyp oder Handler für Schritt {0}.").format(row.step_key))
 
 	def _seed_tasks_from_process_version(self, doc: Document) -> None:
 		if doc.get(self.config.task_fieldname):
@@ -1272,7 +1303,7 @@ class ProcessEngine:
 					faellig_am = None
 			verantwortlich = self._find_default_user_for_role(step.get("standard_verantwortlich_rolle"))
 			task_type = normalize_task_type(step.get("task_type"))
-			handler_key = (step.get("handler_key") or "").strip() or task_type
+			handler_key = step_handler_key(step)
 			# Phase 10: kein Config-Snapshot mehr auf der Aufgabe — Config wird zur Laufzeit
 			# live aus der Prozess Version aufgeloest. Hier nur noch die Vorlagen-Config
 			# validieren (frueh fehlschlagen, falls eine Schritt-Konfig kaputt ist).

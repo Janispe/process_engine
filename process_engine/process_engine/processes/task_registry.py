@@ -94,9 +94,15 @@ def extract_task_config(step_or_task) -> dict:
 	if getattr(step_or_task, "print_format", None):
 		config.setdefault("print_format", (step_or_task.print_format or "").strip())
 	if getattr(step_or_task, "handler_key", None):
-		config.setdefault("handler_key", (step_or_task.handler_key or "").strip())
+		config["handler_key"] = step_or_task.handler_key.strip()
 
 	return config
+
+
+def step_handler_key(step) -> str:
+	"""The explicit step field takes precedence over a legacy inline key."""
+	key = (getattr(step, "handler_key", None) or "").strip()
+	return key or (extract_task_config(step).get("handler_key") or "").strip()
 
 
 def _resolve_runtime_task_config(task_row) -> dict:
@@ -981,6 +987,9 @@ class TaskHandlerRegistry:
 	def __init__(self):
 		self._handlers = {
 			TASK_TYPE_MANUAL_CHECK: ManualCheckTaskHandler(),
+			# Existing tasks also store these manual task types as handler keys.
+			TASK_TYPE_FILE_UPLOAD: ManualCheckTaskHandler(),
+			TASK_TYPE_EMAIL_DRAFT: ManualCheckTaskHandler(),
 			TASK_TYPE_PYTHON_ACTION: PythonActionTaskHandler(),
 			TASK_TYPE_PAPERLESS_EXPORT: PaperlessExportTaskHandler(),
 			TASK_TYPE_PRINT_DOCUMENT: PrintDocumentTaskHandler(),
@@ -993,7 +1002,9 @@ class TaskHandlerRegistry:
 		key = (handler_key or "").strip()
 		if key and context and key in context.custom_handlers:
 			return context.custom_handlers[key]
-		if key and key in self._handlers:
+		if key:
+			if key not in self._handlers:
+				frappe.throw(_("Handler für diesen Prozesstyp nicht verfügbar: {0}").format(key))
 			return self._handlers[key]
 		return self._handlers.get(normalize_task_type(task_type), self._handlers[TASK_TYPE_MANUAL_CHECK])
 

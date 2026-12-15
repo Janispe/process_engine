@@ -171,20 +171,21 @@ class TestConditionRuntime(unittest.TestCase):
 			patch.object(frappe, "get_cached_doc", return_value=version),
 			patch.object(task_registry, "extract_task_config", return_value={"store_in_payload_field": "record_id"}),
 			patch.object(engine, "_get_task_handler", side_effect=lambda row: linked if row is first else followup),
-			patch.object(frappe, "get_doc") as get_doc,
 		):
 			engine._sync_task_fulfillment_state(doc)
 			self.assertEqual(first.erfuellt, 1)
 			self.assertFalse(engine._is_task_unlocked(doc, last))
-			engine._sync_todo_from_row(doc, last)
-			get_doc.assert_not_called()
+			with patch.object(frappe, "get_doc") as get_doc:
+				engine._sync_todo_from_row(doc, last)
+				get_doc.assert_not_called()
 			engine._run_auto_steps(doc)
 			followup.run_action.assert_not_called()
 
 			doc.approved = 1
 			self.assertTrue(engine._is_task_unlocked(doc, last))
-			engine._sync_todo_from_row(doc, last)
-			get_doc.return_value.insert.assert_called_once()
+			with patch.object(frappe, "get_doc") as get_doc:
+				engine._sync_todo_from_row(doc, last)
+				get_doc.return_value.insert.assert_called_once()
 			step.freigabe_wenn = "{"
 			self.assertFalse(engine._is_task_unlocked(doc, last))
 

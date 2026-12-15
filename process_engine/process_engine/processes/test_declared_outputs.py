@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import uuid
+from unittest.mock import patch
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
+from process_engine.process_engine.processes.engine import ProcessPluginRegistry
 from process_engine.process_engine.processes.task_registry import (
 	CreateLinkedDocTaskHandler,
 	DeriveTaskHandler,
@@ -113,6 +115,7 @@ class TestSyncDeclaredOutputs(FrappeTestCase):
 			frappe.delete_doc("Prozess Version", version.name, force=True, ignore_permissions=True)
 			frappe.delete_doc("Prozess Typ", typ.name, force=True, ignore_permissions=True)
 
+	@patch.dict(ProcessPluginRegistry._custom_handlers, {"test.set_flag": PythonActionTaskHandler()})
 	def test_manual_payload_output_preserved(self):
 		# Regression: ein Handler OHNE declared_outputs (python_action) mit MANUELL deklariertem
 		# payload_output (auto_output=0) darf von _sync NICHT entfernt werden (sonst bricht z.B.
@@ -121,6 +124,7 @@ class TestSyncDeclaredOutputs(FrappeTestCase):
 		typ = frappe.get_doc({
 			"doctype": "Prozess Typ", "name1": typ_name, "label": "DO",
 			"is_active": 1, "default_process_type": "Beide",
+			"custom_task_handlers": [{"plugin_key": "test.set_flag"}],
 		}).insert(ignore_permissions=True)
 		version = frappe.get_doc({
 			"doctype": "Prozess Version", "version_key": f"v1-{typ_name}", "titel": "DO v1",
