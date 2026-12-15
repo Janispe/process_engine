@@ -27,7 +27,7 @@ def _iter_triggers() -> list[tuple[str, ProcessTrigger]]:
 	   in den Result-Set aufgenommen. Target-Doctype ist hier immer 'Prozess Instanz'.
 
 	Validiert Uniqueness pro (source_doctype, key). Returns (target_doctype, trigger)."""
-	from process_engine.process_engine.processes.engine import get_runtime_config_for_typ
+	from process_engine.process_engine.processes.engine import MissingProcessPlugin, get_runtime_config_for_typ
 
 	seen: dict[tuple[str, str], str] = {}
 	result: list[tuple[str, ProcessTrigger]] = []
@@ -62,7 +62,13 @@ def _iter_triggers() -> list[tuple[str, ProcessTrigger]]:
 		except Exception:
 			typ_names = []
 		for typ_name in typ_names or []:
-			cfg = get_runtime_config_for_typ(typ_name)
+			try:
+				cfg = get_runtime_config_for_typ(typ_name)
+			except MissingProcessPlugin as exc:
+				# A broken type must not disable unrelated triggers.
+				frappe.clear_last_message()
+				frappe.log_error(title="Missing process plugin", message=str(exc))
+				continue
 			if not cfg:
 				continue
 			for trigger in cfg.triggers or ():

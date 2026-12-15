@@ -13,32 +13,6 @@ from process_engine.process_engine.processes.task_registry import (
 )
 
 
-def _ensure_runtime_registered(runtime_doctype: str, prozess_typ: str | None = None):
-	if get_process_runtime_config(runtime_doctype):
-		return
-	# Phase 8: Consumer-Apps registrieren ihre Domain-Runtimes via Hook
-	# `process_engine_runtimes`. Kein harter Domain-Import mehr in process_engine.
-	from process_engine.process_engine.processes import (
-		ensure_process_runtimes_registered,
-		get_runtime_config_for_typ,
-		register_process_runtime,
-	)
-
-	ensure_process_runtimes_registered()
-	if get_process_runtime_config(runtime_doctype):
-		return
-	# Phase 10: Die generische, datengetriebene Runtime (z.B. "Prozess Instanz") wird pro
-	# prozess_typ gebaut und ist NICHT ueber den Hook registriert (Instanz-Operationen
-	# nutzen ProcessEngine.for_instance ohne Registry). Damit eine Prozess Version aber
-	# ueber die Desk-UI gespeichert werden kann, registrieren wir die Runtime hier aus dem
-	# prozess_typ der Version — gleiches Muster wie die Migrations-Patches.
-	typ = (prozess_typ or "").strip()
-	if typ:
-		cfg = get_runtime_config_for_typ(typ)
-		if cfg:
-			register_process_runtime(cfg)
-
-
 _LOCKED_SCALAR_FIELDS = (
 	"version_key",      # autoname-Field, Umbenennung einer aktiven Version waere katastrophal
 	"runtime_doctype",  # Re-Targeting auf anderen Doctype = stiller Identitaetswechsel
@@ -56,7 +30,6 @@ class ProzessVersion(Document):
 		# Doctype), denn dem User soll die zentrale Aussage "diese Version ist locked"
 		# sofort sichtbar werden, statt einer technischen Sekundaer-Fehlermeldung.
 		self._enforce_active_immutability()
-		self._validate_runtime_doctype()
 		self._normalize_rows()
 		self._sync_declared_outputs()
 		self._validate_active_uniqueness()
@@ -112,7 +85,6 @@ class ProzessVersion(Document):
 					).format(", ".join(diffs))
 				)
 			# Lifecycle-Flag im normalen Save-Flow setzen (kein db_set in validate).
-			# Der direkte DB-Pfad activate_version sichert das zusaetzlich ab.
 			self.wurde_aktiviert = 1
 			return
 
@@ -445,17 +417,21 @@ class ProzessVersion(Document):
 						).format(sk, field)
 					)
 
-	def _validate_runtime_doctype(self):
-		runtime_doctype = (self.runtime_doctype or "").strip()
-		if not runtime_doctype:
-			frappe.throw(_("Runtime Doctype ist erforderlich."))
-		_ensure_runtime_registered(runtime_doctype, self.get("prozess_typ"))
-		if not get_process_runtime_config(runtime_doctype):
-			frappe.throw(_("Kein Process Runtime fuer Doctype registriert: {0}").format(runtime_doctype))
-
 	def _get_runtime_config(self):
+		from process_engine.process_engine.processes import (
+			ensure_process_runtimes_registered,
+			get_runtime_config_for_typ,
+		)
+
 		runtime_doctype = (self.runtime_doctype or "").strip()
-		_ensure_runtime_registered(runtime_doctype, self.get("prozess_typ"))
+		if runtime_doctype == "Prozess Instanz":
+			# Multiple types share this doctype in the same worker.
+			typ = (self.get("prozess_typ") or "").strip()
+			config = get_runtime_config_for_typ(typ)
+			if not config:
+				frappe.throw(_("Prozess Typ fehlt oder ist inaktiv: {0}").format(typ))
+			return config
+		ensure_process_runtimes_registered()
 		config = get_process_runtime_config(runtime_doctype)
 		if not config:
 			frappe.throw(_("Kein Process Runtime fuer Doctype registriert: {0}").format(runtime_doctype))
@@ -733,13 +709,19 @@ def activate_version(name: str) -> str:
 		filters=filters,
 		pluck="name",
 	)
-	for nm in others:
-		frappe.db.set_value("Prozess Version", nm, "is_active", 0, update_modified=False)
-	if not doc.is_active:
-		doc.db_set("is_active", 1, update_modified=False)
-	# Lifecycle-Flag dauerhaft setzen (dieser direkte DB-Pfad umgeht validate).
-	if not doc.wurde_aktiviert:
-		doc.db_set("wurde_aktiviert", 1, update_modified=False)
+	# Validate through the normal save lifecycle, including active uniqueness.
+	# Restore the previous version even when the caller catches a validation error.
+	savepoint = "activate_process_version"
+	frappe.db.savepoint(savepoint)
+	try:
+		for nm in others:
+			frappe.db.set_value("Prozess Version", nm, "is_active", 0, update_modified=False)
+		doc.is_active = 1
+		doc.wurde_aktiviert = 1
+		doc.save()
+	except Exception:
+		frappe.db.rollback(save_point=savepoint)
+		raise
 	return doc.name
 
 
@@ -754,15 +736,15 @@ def get_task_config_schema(prozess_typ: str | None = None, task_type: str | None
 	tt = (task_type or "").strip()
 	hk = (handler_key or "").strip()
 	typ = (prozess_typ or "").strip()
-	handler = None
 	if typ:
 		from process_engine.process_engine.processes.engine import get_runtime_config_for_typ
 
 		cfg = get_runtime_config_for_typ(typ)
-		if cfg:
-			handler = cfg.task_handler_registry.get_handler(
-				handler_key=hk, task_type=tt, context=cfg.task_handler_context
-			)
-	if handler is None:
+		if not cfg:
+			frappe.throw(_("Prozess Typ fehlt oder ist inaktiv: {0}").format(typ))
+		handler = cfg.task_handler_registry.get_handler(
+			handler_key=hk, task_type=tt, context=cfg.task_handler_context
+		)
+	else:
 		handler = TaskHandlerRegistry().get_handler(handler_key=hk, task_type=tt)
 	return handler.config_schema()
