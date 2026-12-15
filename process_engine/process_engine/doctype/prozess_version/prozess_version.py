@@ -10,10 +10,12 @@ from process_engine.process_engine.processes.task_registry import (
 	TASK_TYPE_MANUAL_CHECK,
 	dump_task_config,
 	extract_task_config,
+	step_handler_key,
 )
 
 
 _LOCKED_SCALAR_FIELDS = (
+	"prozess_typ",
 	"version_key",      # autoname-Field, Umbenennung einer aktiven Version waere katastrophal
 	"runtime_doctype",  # Re-Targeting auf anderen Doctype = stiller Identitaetswechsel
 	"titel",
@@ -388,7 +390,7 @@ class ProzessVersion(Document):
 			if not sk:
 				continue
 			task_type = (schritt.get("task_type") or "").strip()
-			handler_key = (schritt.get("handler_key") or "").strip()
+			handler_key = step_handler_key(schritt)
 			raw = (schritt.get("konfig_json") or "").strip()
 			if not raw:
 				continue
@@ -461,7 +463,7 @@ class ProzessVersion(Document):
 			if parent_step_key and parent_step_key not in seen_keys:
 				frappe.throw(_("Parent Step Key existiert nicht: {0}").format(parent_step_key))
 			handler = runtime_config.task_handler_registry.get_handler(
-				handler_key=(row.handler_key or "").strip(),
+				handler_key=step_handler_key(row),
 				task_type=row.task_type,
 				context=runtime_config.task_handler_context,
 			)
@@ -535,7 +537,7 @@ class ProzessVersion(Document):
 			if not sk:
 				continue
 			handler = runtime_config.task_handler_registry.get_handler(
-				handler_key=(row.handler_key or "").strip(),
+				handler_key=step_handler_key(row),
 				task_type=row.task_type,
 				context=runtime_config.task_handler_context,
 			)
@@ -616,7 +618,7 @@ class ProzessVersion(Document):
 			if not sk:
 				continue
 			handler = runtime_config.task_handler_registry.get_handler(
-				handler_key=(row.handler_key or "").strip(),
+				handler_key=step_handler_key(row),
 				task_type=row.task_type,
 				context=runtime_config.task_handler_context,
 			)

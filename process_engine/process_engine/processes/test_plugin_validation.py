@@ -62,7 +62,7 @@ class TestPluginValidation(FrappeTestCase):
 			"runtime_doctype": "Prozess Instanz", "prozess_typ": typ, "is_active": 0,
 			"schritte": [{
 				"step_key": "check", "titel": "Check", "task_type": "manual_check",
-				"handler_key": key or typ, "sichtbar_fuer_prozess_typ": "Beide",
+				"handler_key": typ if key is None else key, "sichtbar_fuer_prozess_typ": "Beide",
 			}],
 			**dates,
 		}).insert()
@@ -86,6 +86,10 @@ class TestPluginValidation(FrappeTestCase):
 				get_task_config_schema(typ, "manual_check", foreign)
 			with self.assertRaises(frappe.ValidationError):
 				self.draft(typ, foreign)
+			version.schritte[0].handler_key = ""
+			version.schritte[0].konfig_json = frappe.as_json({"handler_key": foreign})
+			with self.assertRaises(frappe.ValidationError):
+				version.validate()
 			activate_version(version.name)
 			self.assertEqual(self.start(typ).aufgaben[0].handler_key, typ)
 			self.assertEqual(self.start(typ, version.name).prozess_version, version.name)
@@ -106,7 +110,8 @@ class TestPluginValidation(FrappeTestCase):
 				del registry[typ]
 				for operation in (
 					lambda: activate_version(draft.name), lambda: self.start(typ),
-					lambda: self.start(typ, active), instance.save,
+					lambda: self.start(typ, active),
+					lambda: frappe.get_doc("Prozess Instanz", instance.name).save(),
 					lambda: ProcessEngine.for_instance(instance).get_completion_blockers(instance.name),
 				):
 					with self.assertRaisesRegex(MissingProcessPlugin, typ):
