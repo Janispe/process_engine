@@ -374,6 +374,15 @@ class ProcessEngine:
 		self._validate_orchestrator_backend_lock(doc)
 		self._ensure_process_type_default(doc)
 		self._validate_version_lock(doc)
+		if doc.get(self.config.process_version_fieldname):
+			seen = set()
+			for row in doc.get(self.config.task_fieldname) or []:
+				if self.step_definition(doc, row) is None:
+					frappe.throw(_("Aufgabe ohne gültigen Versionsschritt: {0}").format(row.aufgabe))
+				key = row.step_key.strip()
+				if key in seen:
+					frappe.throw(_("Versionsschritt mehrfach zugeordnet: {0}").format(key))
+				seen.add(key)
 		for fn in self.config.validators:
 			fn(doc)
 		self._read_todo_statuses(doc)
@@ -781,10 +790,15 @@ class ProcessEngine:
 		before_typ = (getattr(before, self.config.process_type_fieldname, None) or "").strip()
 		current_version = (doc.get(self.config.process_version_fieldname) or "").strip()
 		current_typ = (doc.get(self.config.process_type_fieldname) or "").strip()
-		if before_version and current_version and before_version != current_version:
+		if before_version and before_version != current_version:
 			frappe.throw(_("Prozessversion darf bei bestehenden Prozessdokumenten nicht geaendert werden."))
 		if before_typ and current_typ and before_typ != current_typ:
 			frappe.throw(_("Prozess-Typ darf bei bestehenden Prozessdokumenten nicht geaendert werden."))
+		if before_version:
+			current = {row.name: row.step_key for row in doc.get(self.config.task_fieldname) or []}
+			for row in before.get(self.config.task_fieldname) or []:
+				if row.name not in current or current[row.name] != row.step_key:
+					frappe.throw(_("Die Schrittzuordnung einer gespeicherten Aufgabe darf nicht geändert werden."))
 
 	def _read_todo_statuses(self, doc: Document) -> None:
 		for row in doc.get(self.config.task_fieldname) or []:
@@ -1017,7 +1031,7 @@ class ProcessEngine:
 
 	def step_definition(self, doc, row):
 		version_name = doc.get(self.config.process_version_fieldname)
-		if not version_name or not getattr(row, "step_key", None):
+		if not version_name or not (getattr(row, "step_key", None) or "").strip():
 			return None
 		try:
 			version = frappe.get_cached_doc(self.config.process_version_doctype, version_name)
@@ -1027,7 +1041,9 @@ class ProcessEngine:
 
 	def _task_condition(self, doc, row, field):
 		step = self.step_definition(doc, row)
-		raw = step.get(field) if step else None
+		if step is None:
+			return None if doc.get(self.config.process_version_fieldname) else True
+		raw = step.get(field)
 		if not raw:
 			return True
 		try:

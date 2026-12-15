@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import frappe
 
 from ..doctype.prozess_instanz.prozess_instanz import get_task_runtime_actions
+from ..doctype.prozess_version.prozess_version import activate_version
 from ..patches.post_model_sync import validate_existing_conditions
 from . import task_registry, triggers
 from .engine import ProcessEngine, ProcessRuntimeConfig, ProcessTrigger
@@ -78,7 +79,9 @@ class TestConditionRuntime(unittest.TestCase):
 		review.parent_step_key = "start"
 		finish.depends_on_json = '["review"]'
 		version = frappe._dict(schritte=[
+			frappe._dict(step_key="start"),
 			frappe._dict(step_key="review", sichtbar_wenn=visibility, freigabe_wenn=release),
+			frappe._dict(step_key="finish"),
 		])
 		doc = frappe._dict(
 			doctype=source, name="example", prozess_version="v1", aufgaben=rows, approved=0,
@@ -159,6 +162,7 @@ class TestConditionRuntime(unittest.TestCase):
 		step = frappe._dict(step_key="record", freigabe_wenn=rule("doc.approved", "==", 1))
 		version = frappe._dict(schritte=[
 			step, frappe._dict(step_key="inspect", sichtbar_wenn=rule("doc.inspect", "==", 1)),
+			frappe._dict(step_key="dispatch"),
 		])
 		linked = task_registry.CreateLinkedDocTaskHandler()
 		followup = Mock(is_auto=True)
@@ -183,6 +187,62 @@ class TestConditionRuntime(unittest.TestCase):
 			get_doc.return_value.insert.assert_called_once()
 			step.freigabe_wenn = "{"
 			self.assertFalse(engine._is_task_unlocked(doc, last))
+
+	def test_persisted_task_cannot_change_version_step(self):
+		engine = ProcessEngine(ProcessRuntimeConfig("Device", "Prozess Version", "Prozess Schritt", "Device"))
+		before = frappe._dict(prozess_version="v1", aufgaben=[frappe._dict(name="task", step_key="review")])
+		row = frappe._dict(name="task", step_key="review", task_type="manual_check", aufgabe="Review")
+		doc = frappe._dict(
+			prozess_version="v1", prozess_typ="Device", aufgaben=[row], is_new=lambda: False,
+			get_doc_before_save=lambda: before, approved=0,
+		)
+		version = frappe._dict(schritte=[
+			frappe._dict(step_key="review", freigabe_wenn=rule("doc.approved", "==", 1)),
+			frappe._dict(step_key="other"),
+		])
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=version),
+			patch.object(engine, "_validate_selected_process_version"),
+			patch.object(engine, "_ensure_orchestrator_backend_default"),
+			patch.object(engine, "_validate_orchestrator_backend_lock"),
+		):
+			engine._validate_version_lock(doc)
+			self.assertFalse(engine._is_task_unlocked(doc, row))
+			for key in ("other", "unknown", "", None):
+				row.step_key = key
+				with self.subTest(key=key), self.assertRaises(frappe.ValidationError):
+					engine.validate(doc)
+				if key != "other":
+					with self.assertRaises(frappe.ValidationError):
+						engine._require_task_unlocked(doc, row, "complete")
+					self.assertFalse(engine._task_visible(doc, row))
+			row.step_key = "review"
+			doc.aufgaben.append(frappe._dict(name="copy", step_key="review"))
+			with self.assertRaises(frappe.ValidationError):
+				engine.validate(doc)
+			doc.aufgaben = []
+			with self.assertRaises(frappe.ValidationError):
+				engine.validate(doc)
+
+	def test_invalid_draft_cannot_replace_active_version(self):
+		for field in ("sichtbar_wenn", "freigabe_wenn"):
+			step = frappe._dict(idx=2, step_key="review")
+			step[field] = "{"
+			draft = frappe._dict(
+				name="draft", is_active=0, wurde_aktiviert=0, check_permission=Mock(), db_set=Mock(),
+				schritte=[frappe._dict(idx=1, step_key="start"), step],
+			)
+			with (
+				self.subTest(field=field),
+				patch.object(frappe, "get_doc", return_value=draft),
+				patch.object(frappe, "get_all", return_value=["active"]),
+				patch.object(frappe.db, "set_value") as deactivate,
+			):
+				with self.assertRaises(frappe.ValidationError):
+					activate_version(draft.name)
+				deactivate.assert_not_called()
+				draft.db_set.assert_not_called()
+				self.assertFalse(draft.is_active or draft.wurde_aktiviert)
 
 	def test_migration_reports_all_invalid_fields(self):
 		step = frappe._dict(parent="v1", idx=1, name="a", sichtbar_wenn="{", freigabe_wenn="{}")

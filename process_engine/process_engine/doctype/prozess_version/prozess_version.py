@@ -724,6 +724,8 @@ def get_activation_preview(name: str) -> dict:
 def activate_version(name: str) -> str:
 	doc = frappe.get_doc("Prozess Version", name)
 	doc.check_permission("write")
+	for row in doc.schritte or []:
+		validate_row(row, "sichtbar_wenn", "freigabe_wenn")
 	filters = _active_version_scope_filters(doc)
 	filters["name"] = ("!=", doc.name)
 	others = frappe.get_all(
