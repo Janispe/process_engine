@@ -16,7 +16,7 @@
 //   helpers           — Frei wählbare Hilfsobjekte für Widgets:
 //                       { getMeta(doctype), mailTemplates, fetchMeta, frm, ... }
 
-import React, { useState, useMemo, useCallback, useEffect } from "react";
+import React, { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import { InstanceGraph } from "./instance-graph.jsx";
 import { TaskPane } from "./instance-tasks.jsx";
 import {
@@ -173,8 +173,20 @@ export function InstanceApp(props) {
     return out;
   }, [statusMap, version.schritte]);
 
-  // Complete handler: optimistically apply, then let bridge persist.
+  // Reserve the step synchronously, before an upload or dispatch can start.
+  const submitting = useRef(new Set());
   const handleComplete = useCallback(async (stepKey, data = {}) => {
+    // The Frappe bridge reloads the document with server-evaluated conditions.
+    if (helpers?.frm && onCompleteStep) {
+      if (submitting.current.has(stepKey)) return;
+      submitting.current.add(stepKey);
+      try {
+        await onCompleteStep(stepKey, data);
+      } finally {
+        submitting.current.delete(stepKey);
+      }
+      return;
+    }
     // Optimistic local update — bridge can overwrite with canonical state if it
     // returns one.
     let newStatus = statusMap, newPayload = payload, newEvents = instance.events || [];
@@ -236,7 +248,7 @@ export function InstanceApp(props) {
         console.error("onCompleteStep failed:", err);
       }
     }
-  }, [statusMap, payload, instance, version, onCompleteStep]);
+  }, [statusMap, payload, instance, version, onCompleteStep, helpers]);
 
   const layoutClass =
     layout === "tasks-first" ? "layout-tasks" :

@@ -17,31 +17,31 @@
 	// window.hausverwaltung.process_triggers darauf zugreifen.
 	window.hausverwaltung = window.hausverwaltung || {};
 
-	// Cache-Key = (doctype, name) — pro Form-Instanz einmal laden. Bei Navigation
-	// zwischen verschiedenen Docs desselben Doctypes wird neu geholt, da
-	// visibility_check pro Source-Doc anders ausfallen kann.
-	const trigger_cache = {};
+	// Only the latest refresh may add buttons to a form.
+	const pending = new WeakMap();
 
 	async function _fetch_triggers(doctype, name) {
-		const cache_key = `${doctype}::${name || ""}`;
-		if (trigger_cache[cache_key]) return trigger_cache[cache_key];
 		const { message } = await frappe.call({
 			method: "process_engine.process_engine.processes.triggers.get_triggers_for_source",
 			args: { source_doctype: doctype, source_name: name || null },
 		});
-		trigger_cache[cache_key] = message || [];
-		return trigger_cache[cache_key];
+		return message || [];
 	}
 
 	async function attach_to_form(frm) {
-		if (!frm || frm.is_new()) return;
+		if (!frm) return;
+		const request = {};
+		pending.set(frm, request);
+		if (frm.is_new()) return;
+		const name = frm.doc.name;
 		let triggers;
 		try {
-			triggers = await _fetch_triggers(frm.doctype, frm.doc.name);
+			triggers = await _fetch_triggers(frm.doctype, name);
 		} catch (err) {
 			console.error("process_engine.process_triggers: fetch failed", err);
 			return;
 		}
+		if (pending.get(frm) !== request || frm.doc.name !== name) return;
 		for (const t of triggers) {
 			frm.add_custom_button(
 				__(t.button_label),
@@ -83,7 +83,7 @@
 			if (!dt || _registered_doctypes.has(dt)) continue;
 			_registered_doctypes.add(dt);
 			frappe.ui.form.on(dt, "refresh", (frm) => {
-				window.process_engine?.process_triggers?.attach_to_form(frm);
+				return window.process_engine?.process_triggers?.attach_to_form(frm);
 			});
 		}
 	}

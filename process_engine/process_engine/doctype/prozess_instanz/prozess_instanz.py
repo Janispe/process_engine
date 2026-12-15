@@ -115,6 +115,7 @@ def get_task_action_dialog(docname: str, row_name: str, action_key: str) -> dict
 	row = next((r for r in (doc.aufgaben or []) if r.name == row_name), None)
 	if not row:
 		frappe.throw(_("Aufgabe '{0}' nicht gefunden.").format(row_name))
+	engine._require_task_unlocked(doc, row, action_key)
 	handler = engine._get_task_handler(row)
 	descriptors = handler.runtime_actions(ctx, doc, row) or []
 	if not any(d.get("key") == action_key for d in descriptors):
@@ -168,6 +169,8 @@ def get_task_views(docname: str) -> dict:
 
 	result: dict = {}
 	for row in doc.aufgaben or []:
+		if not engine._task_visible(doc, row):
+			continue
 		try:
 			view = engine._get_task_handler(row).task_view(ctx, doc, row)
 		except Exception:
@@ -215,15 +218,17 @@ def _apply_action_gates(engine, doc, row, descriptor: dict, instance_lock_reason
 		return True, (descriptor.get("reason") or _("Aktion ist derzeit nicht erlaubt."))
 	if instance_lock_reason:
 		return True, instance_lock_reason
+	if not engine._conditions_allow(doc, row):
+		return True, _("Aufgabe ist nicht freigegeben.")
 	if descriptor.get("ignore_lock"):
 		return False, ""
-	if bool(getattr(row, "pflicht", 0)) and not engine._is_task_unlocked(doc, row):
+	if not engine._is_task_unlocked(doc, row):
 		return True, _("Vorgaenger noch nicht freigegeben.")
 	return False, ""
 
 
 @frappe.whitelist()
-def get_task_runtime_actions(docname: str) -> dict:
+def get_task_runtime_actions(docname: str, include_state: int = 0) -> dict:
 	"""Pro Aufgabe die client-tauglichen Laufzeit-Aktionen (aus der Handler-Selbstbeschreibung).
 
 	Rueckgabe: {row_name: [{key, label, primary, dialog, disabled, reason}, ...]}.
@@ -236,7 +241,12 @@ def get_task_runtime_actions(docname: str) -> dict:
 	instance_lock_reason = _instance_lock_reason(doc)
 
 	result: dict = {}
+	states = {}
 	for row in doc.aufgaben or []:
+		if not engine._task_visible(doc, row):
+			continue
+		if include_state:
+			states[row.name] = engine._is_task_unlocked(doc, row)
 		try:
 			descriptors = engine._get_task_handler(row).runtime_actions(ctx, doc, row) or []
 		except Exception:
@@ -262,7 +272,7 @@ def get_task_runtime_actions(docname: str) -> dict:
 				"reason": reason,
 			})
 		result[row.name] = client_actions
-	return result
+	return {"actions": result, "unlocked": states} if include_state else result
 
 
 # Phase D: nur diese Navigations-Arten sind erlaubt. Allowlist serverseitig, damit ein

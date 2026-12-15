@@ -167,7 +167,7 @@ function TaskDetail({ step, statusRec, version, payload, onComplete, helpers }) 
     (r) => r.step_key === step.step_key && r.kind === "payload_input"
   );
   const missing = myInputs.filter((r) => payload[r.target] == null || payload[r.target] === "");
-  const blocked = statusRec.status === "pending" && missing.length > 0;
+  const blocked = statusRec.status === "pending" && (statusRec.locked || missing.length > 0);
 
   return (
     <div className="td" style={{ ...ttStyleInst(step.task_type), ...stStyle }}>
@@ -231,10 +231,11 @@ function TaskDetail({ step, statusRec, version, payload, onComplete, helpers }) 
             fontSize: 13,
           }}>
             <div style={{ fontWeight: 600, color: "var(--warn)", marginBottom: 4 }}>
-              Wartet auf Vorgänger
+              {statusRec.locked ? "Wartet auf Freigabe" : "Wartet auf Vorgänger"}
             </div>
-            <div>
-              Diese Aufgabe wird verfügbar, sobald folgende Felder befüllt sind:
+            {statusRec.locked && <div>Die Freigabebedingung ist noch nicht erfüllt oder ein Vorgänger ist offen.</div>}
+            {missing.length > 0 && <div>
+              Fehlende Eingaben
               <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
                 {missing.map((r) => {
                   const p = producer[r.target];
@@ -246,7 +247,7 @@ function TaskDetail({ step, statusRec, version, payload, onComplete, helpers }) 
                   );
                 })}
               </ul>
-            </div>
+            </div>}
           </div>
         ) : statusRec.status === "done" ? (
           <div style={{

@@ -4,6 +4,7 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
+from process_engine.process_engine.processes.conditions import validate_row
 from process_engine.process_engine.processes.engine import get_process_runtime_config
 from process_engine.process_engine.processes.task_registry import (
 	TASK_TYPE_MANUAL_CHECK,
@@ -492,6 +493,7 @@ class ProzessVersion(Document):
 			# source_field ein Link-Spec mit passendem Ziel-Doctype ist). Best-effort: Handler,
 			# die es nicht brauchen, ignorieren das Flag.
 			row.flags.version_payload_specs = self.get("payload_field_specs") or []
+			validate_row(row, "sichtbar_wenn", "freigabe_wenn")
 			handler.validate_config(row)
 
 		# Edge-Validierung (DAG-Kanten in schritt_kanten)
@@ -722,6 +724,8 @@ def get_activation_preview(name: str) -> dict:
 def activate_version(name: str) -> str:
 	doc = frappe.get_doc("Prozess Version", name)
 	doc.check_permission("write")
+	for row in doc.schritte or []:
+		validate_row(row, "sichtbar_wenn", "freigabe_wenn")
 	filters = _active_version_scope_filters(doc)
 	filters["name"] = ("!=", doc.name)
 	others = frappe.get_all(

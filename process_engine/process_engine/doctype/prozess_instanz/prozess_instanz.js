@@ -104,7 +104,7 @@ async function _pe_render_instance_view(frm) {
 	field.$wrapper.append(container);
 
 	// Version (eine pro Instanz) + Action-Deskriptoren parallel laden.
-	const [version, actionsByRow] = await Promise.all([
+	const [version, { actions: actionsByRow, unlocked }] = await Promise.all([
 		frappe.db.get_doc("Prozess Version", frm.doc.prozess_version),
 		_pe_get_actions(frm),
 	]);
@@ -121,10 +121,11 @@ async function _pe_render_instance_view(frm) {
 	const statusMap = {};
 	for (const row of frm.doc.aufgaben || []) {
 		const sk = (row.step_key || "").trim();
-		if (!sk) continue;
+		if (!sk || !Object.hasOwn(unlocked, row.name)) continue;
 		rowByStep[sk] = row;
 		statusMap[sk] = {
-			status: _pe_status_token(frm, row),
+			status: _pe_status_token(row, unlocked[row.name]),
+			locked: !unlocked[row.name],
 			faelligkeit_am: row.faellig_am || null,
 			erledigt_am: row.erfuellt_am || null,
 			kommentar: "",
@@ -133,19 +134,18 @@ async function _pe_render_instance_view(frm) {
 				: null,
 		};
 	}
-	// Schritte ohne Aufgaben-Row -> als wartend zeigen, statt unsichtbar.
-	for (const s of version.schritte || []) {
-		const sk = (s.step_key || "").trim();
-		if (sk && !statusMap[sk]) statusMap[sk] = { status: "pending" };
-	}
+	const steps = (version.schritte || []).filter((s) => Object.hasOwn(rowByStep, s.step_key.trim()));
+	const io = (version.schritt_io || []).filter((r) =>
+		Object.hasOwn(rowByStep, r.step_key) && (r.kind !== "step_input" || Object.hasOwn(rowByStep, r.target))
+	);
 
 	window.ProcessInstanceReact.mount(container, {
 		version: {
 			version_key: version.version_key,
 			titel: version.titel,
 			prozess_typ: version.prozess_typ,
-			schritte: version.schritte || [],
-			schritt_io: version.schritt_io || [],
+			schritte: steps,
+			schritt_io: io,
 			payload_field_specs: version.payload_field_specs || [],
 		},
 		instance: {
@@ -230,31 +230,10 @@ async function _pe_render_instance_view(frm) {
 
 // ---- Status: DE-Aufgaben-Status -> Viewer-Tokens -------------------------------
 
-function _pe_status_token(frm, row) {
-	if (row.erfuellt || (row.status || "") === "Erledigt") return "done";
-	if ((row.status || "") === "In Arbeit") return "in_progress";
-	// Offen: freigeschaltet (direkte Vorgaenger erfuellt) -> ready, sonst wartend.
-	return _pe_task_unlocked(frm, row) ? "ready" : "pending";
-}
-
-// UX-Approximation (direkte deps); Server entscheidet transitiv. Genuegt fuers Token.
-function _pe_task_unlocked(frm, row) {
-	let deps = [];
-	try {
-		deps = JSON.parse(row.depends_on_json || "[]");
-	} catch (e) {
-		deps = [];
-	}
-	if (!Array.isArray(deps) || !deps.length) return true;
-	const byStep = {};
-	for (const r of frm.doc.aufgaben || []) {
-		const k = (r.step_key || "").trim();
-		if (k) byStep[k] = r;
-	}
-	return deps.every((d) => {
-		const p = byStep[(d || "").trim()];
-		return !p || p.erfuellt;
-	});
+function _pe_status_token(row, unlocked) {
+	if (row.erfuellt || row.status === "Erledigt") return "done";
+	if (!unlocked) return "pending";
+	return row.status === "In Arbeit" ? "in_progress" : "ready";
 }
 
 // ---- file_upload: Datei anhaengen + Payload-Feld setzen ------------------------
@@ -341,14 +320,12 @@ function _pe_user_values(taskType, data) {
 
 // ---- Helpers -------------------------------------------------------------------
 
-function _pe_get_actions(frm) {
-	return frappe
-		.call({ method: PE_GET_ACTIONS, args: { docname: frm.doc.name } })
-		.then((r) => r.message || {})
-		.catch((err) => {
-			console.error("get_task_runtime_actions failed", err);
-			return {};
-		});
+async function _pe_get_actions(frm) {
+	const response = await frappe.call({
+		method: PE_GET_ACTIONS,
+		args: { docname: frm.doc.name, include_state: 1 },
+	});
+	return response.message;
 }
 
 function _pe_initials(name) {
