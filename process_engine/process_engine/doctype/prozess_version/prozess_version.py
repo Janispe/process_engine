@@ -443,6 +443,10 @@ class ProzessVersion(Document):
 		import graphlib
 
 		runtime_config = self._get_runtime_config()
+		before = self.get_doc_before_save()
+		previous_keys = {
+			step.name: (step.handler_key or "").strip() for step in (before.schritte or [])
+		} if before else {}
 		seen_keys: set[str] = set()
 		for idx, row in enumerate(self.get("schritte") or [], start=1):
 			if not row.reihenfolge:
@@ -451,9 +455,16 @@ class ProzessVersion(Document):
 				row.step_key = f"step_{idx:02d}"
 			if not (row.task_type or "").strip():
 				row.task_type = TASK_TYPE_MANUAL_CHECK
-			# Phase 10: konfig_json ist die einzige Config-Quelle auf der Vorlage
-			# (config_json wurde entfernt). extract_task_config liest jetzt konfig_json.
-			row.konfig_json = dump_task_config(extract_task_config(row))
+			if self.is_new() or not (self.is_active or self.wurde_aktiviert):
+				# Keep one editable source of truth. A legacy inline-only key
+				# is valid, but a stale copy must not undo an editor clear.
+				config = extract_task_config(row)
+				inline_key = (config.pop("handler_key", None) or "").strip()
+				key = (row.handler_key or "").strip()
+				if not key and not previous_keys.get(row.name):
+					key = inline_key
+				row.handler_key = key
+				row.konfig_json = dump_task_config(config)
 			step_key = (row.step_key or "").strip()
 			if step_key in seen_keys:
 				frappe.throw(_("Step Key ist doppelt: {0}").format(step_key))

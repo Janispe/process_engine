@@ -5,6 +5,7 @@ import frappe
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_days, today
 
+from process_engine.process_engine.doctype.prozess_instanz.prozess_instanz import get_task_runtime_actions
 from process_engine.process_engine.doctype.prozess_version.prozess_version import (
 	activate_version,
 	get_task_config_schema,
@@ -56,15 +57,16 @@ class TestPluginValidation(FrappeTestCase):
 			typ.append(table, {"plugin_key": key})
 		return typ.insert().name
 
-	def draft(self, typ, key=None, **dates):
+	def draft(self, typ, key=None, *, task_type="manual_check", config=None, **fields):
 		return frappe.get_doc({
 			"doctype": "Prozess Version", "version_key": uuid4().hex, "titel": typ,
 			"runtime_doctype": "Prozess Instanz", "prozess_typ": typ, "is_active": 0,
 			"schritte": [{
-				"step_key": "check", "titel": "Check", "task_type": "manual_check",
+				"step_key": "check", "titel": "Check", "task_type": task_type,
+				"konfig_json": frappe.as_json(config or {}),
 				"handler_key": typ if key is None else key, "sichtbar_fuer_prozess_typ": "Beide",
 			}],
-			**dates,
+			**fields,
 		}).insert()
 
 	def start(self, typ, version=None, **fields):
@@ -99,6 +101,97 @@ class TestPluginValidation(FrappeTestCase):
 				self.start(typ, version.name, aufgaben=[{
 					"step_key": "check", "aufgabe": "Check", "handler_key": "manual_check",
 				}])
+
+	def draft_with_input(self, typ, key="", **kwargs):
+		return self.draft(
+			typ, key,
+			payload_field_specs=[{"fieldname": "source_text", "label": "Source", "fieldtype": "Data"}],
+			schritt_io=[{"step_key": "check", "kind": "payload_input", "target": "source_text"}],
+			**kwargs,
+		)
+
+	def test_default_handler_and_task_type_are_bound_on_insert_and_edit(self):
+		typ = self.make_type("report_text")
+		version = self.draft_with_input(typ, task_type="print_document", config={"print_format": "Sample"})
+		activate_version(version.name)
+		instance = self.start(typ)
+		self.assertFalse(instance.aufgaben[0].handler_key)
+		for task_type, key in (
+			("print_document", "manual_check"), ("manual_check", "print_document"), ("manual_check", ""),
+		):
+			with self.subTest(task_type=task_type, key=key):
+				row = {"step_key": "check", "aufgabe": "Check", "task_type": task_type, "handler_key": key}
+				with self.assertRaisesRegex(frappe.ValidationError, "check"):
+					self.start(typ, version.name, aufgaben=[row])
+				saved = frappe.get_doc("Prozess Instanz", instance.name)
+				saved.aufgaben[0].task_type = task_type
+				saved.aufgaben[0].handler_key = key
+				with self.assertRaisesRegex(frappe.ValidationError, "check"):
+					saved.save()
+		# Older instances persisted the built-in name for a default selection.
+		instance.aufgaben[0].handler_key = "print_document"
+		instance.save()
+		self.assertFalse(instance.aufgaben[0].erfuellt)
+
+	def test_clearing_draft_handler_does_not_restore_inline_copy(self):
+		typ = self.make_type("normalized_text")
+		for stale_copy in (False, True):
+			with self.subTest(stale_copy=stale_copy):
+				version = self.draft_with_input(typ, typ)
+				version.reload()
+				step = version.schritte[0]
+				self.assertEqual(step.handler_key, typ)
+				self.assertNotIn("handler_key", frappe.parse_json(step.konfig_json))
+				if stale_copy:
+					step.konfig_json = frappe.as_json({"handler_key": typ})
+				step.handler_key = ""
+				version.save()
+				version.reload()
+				self.assertFalse(version.schritte[0].handler_key)
+				self.assertNotIn("handler_key", frappe.parse_json(version.schritte[0].konfig_json))
+				self.assertEqual([s.fieldname for s in version.payload_field_specs], ["source_text"])
+				activate_version(version.name)
+				instance = self.start(typ)
+				handler = ProcessEngine.for_instance(instance)._get_task_handler(instance.aufgaben[0])
+				self.assertIs(type(handler), ManualCheckTaskHandler)
+
+		legacy = self.draft_with_input(typ, config={"handler_key": typ, "option": "keep"})
+		legacy.reload()
+		self.assertEqual(legacy.schritte[0].handler_key, typ)
+		self.assertEqual(frappe.parse_json(legacy.schritte[0].konfig_json), {"option": "keep"})
+
+	def test_default_and_explicit_handler_with_same_name(self):
+		typ = self.make_type("result_text")
+		custom = OutputHandler("custom_result")
+		ProcessPluginRegistry.register_custom_handler("manual_check", custom)
+		doc = frappe.get_doc("Prozess Typ", typ)
+		doc.append("custom_task_handlers", {"plugin_key": "manual_check"})
+		doc.save()
+		for key in ("", "manual_check"):
+			with self.subTest(key=key):
+				schema = get_task_config_schema(typ, "manual_check", key)
+				self.assertEqual(schema, custom.config_schema() if key else None)
+				version = self.draft_with_input(typ, key)
+				outputs = [s.fieldname for s in version.payload_field_specs if s.auto_output]
+				self.assertEqual(outputs, ["custom_result"] if key else [])
+				activate_version(version.name)
+				with patch.object(custom, "seed_detail") as seed:
+					instance = self.start(typ)
+					self.assertEqual(seed.called, bool(key))
+				instance.reload()
+				with patch.object(custom, "runtime_actions", wraps=custom.runtime_actions) as actions:
+					get_task_runtime_actions(instance.name)
+					self.assertEqual(actions.called, bool(key))
+				row = instance.aufgaben[0]
+				self.assertEqual(row.handler_key or "", key)
+				handler = ProcessEngine.for_instance(instance)._get_task_handler(row)
+				if key:
+					self.assertIs(handler, custom)
+				else:
+					self.assertIs(type(handler), ManualCheckTaskHandler)
+				row.handler_key = "" if key else "manual_check"
+				with self.assertRaises(frappe.ValidationError):
+					instance.save()
 
 	def test_plugin_loss_blocks_replacement_start_and_execution(self):
 		typ = self.make_type("checked_text")

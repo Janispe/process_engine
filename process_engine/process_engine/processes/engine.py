@@ -35,8 +35,8 @@ from process_engine.process_engine.processes.task_registry import (
 	TaskHandlerContext,
 	TaskHandlerRegistry,
 	extract_task_config,
-	step_handler_key,
 	normalize_task_type,
+	step_handler_key,
 )
 
 STATUS_ABGESCHLOSSEN = "Abgeschlossen"
@@ -1180,16 +1180,25 @@ class ProcessEngine:
 			frappe.throw(_("Prozessversion {0} ist nicht aktiv oder nicht gültig.").format(version_name))
 		steps = {}
 		for step in version.get("schritte") or []:
+			task_type = normalize_task_type(step.task_type)
 			key = step_handler_key(step)
-			self.config.task_handler_registry.get_handler(
-				handler_key=key, task_type=step.task_type, context=self.config.task_handler_context
+			handler = self.config.task_handler_registry.get_handler(
+				handler_key=key, task_type=task_type, context=self.config.task_handler_context
 			)
-			steps[(step.step_key or "").strip()] = key
+			steps[(step.step_key or "").strip()] = (task_type, key or task_type, handler)
 		for row in doc.get(self.config.task_fieldname) or []:
-			self._get_task_handler(row)
 			expected = steps.get((row.step_key or "").strip())
-			if expected and (row.handler_key or "").strip() != expected:
-				frappe.throw(_("Abweichender Handler für Schritt {0}.").format(row.step_key))
+			if expected is None:
+				frappe.throw(_("Aufgabe ohne gültigen Versionsschritt: {0}").format(row.step_key))
+			task_type, key, handler = expected
+			# Older rows store the default type as a key. Accept that spelling
+			# only when it still resolves to the same handler in this context.
+			if (
+				(row.task_type or "").strip() != task_type
+				or ((row.handler_key or "").strip() or task_type) != key
+				or self._get_task_handler(row) is not handler
+			):
+				frappe.throw(_("Abweichender Aufgabentyp oder Handler für Schritt {0}.").format(row.step_key))
 
 	def _seed_tasks_from_process_version(self, doc: Document) -> None:
 		if doc.get(self.config.task_fieldname):
@@ -1294,7 +1303,7 @@ class ProcessEngine:
 					faellig_am = None
 			verantwortlich = self._find_default_user_for_role(step.get("standard_verantwortlich_rolle"))
 			task_type = normalize_task_type(step.get("task_type"))
-			handler_key = step_handler_key(step) or task_type
+			handler_key = step_handler_key(step)
 			# Phase 10: kein Config-Snapshot mehr auf der Aufgabe — Config wird zur Laufzeit
 			# live aus der Prozess Version aufgeloest. Hier nur noch die Vorlagen-Config
 			# validieren (frueh fehlschlagen, falls eine Schritt-Konfig kaputt ist).
