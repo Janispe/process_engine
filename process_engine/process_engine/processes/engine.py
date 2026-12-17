@@ -6,7 +6,7 @@ from typing import Callable, Any
 
 import frappe
 from frappe import _
-from . import conditions
+from . import automatic, conditions
 from frappe.model.document import Document
 from frappe.utils import add_days, get_datetime, getdate, now_datetime, today
 
@@ -18,6 +18,7 @@ from process_engine.process_engine.integrations.temporal.adapters.process_adapte
 	ACTION_GENERATE_PRINT_TASK,
 	ACTION_RUN_PYTHON_TASK,
 	ACTION_SET_TASK_STATUS,
+	ACTION_START,
 	get_target_status,
 	is_status_action,
 	is_task_action,
@@ -395,6 +396,7 @@ class ProcessEngine:
 		for fn in self.config.update_hooks:
 			fn(doc)
 		self._validate_bypass_fields(doc)
+		automatic.prepare(self, doc)
 		self._ensure_task_detail_rows(doc)
 		self._sync_task_fulfillment_state(doc)
 		self._run_auto_steps(doc)
@@ -413,6 +415,7 @@ class ProcessEngine:
 
 	def on_update(self, doc: Document) -> None:
 		self._ensure_todos_if_started(doc)
+		automatic.enqueue_ready(self, doc)
 		if (doc.get(self.config.status_fieldname) or "").strip() in {
 			STATUS_ABSCHLUSSPRUEFUNG,
 			STATUS_ABGESCHLOSSEN,
@@ -606,6 +609,11 @@ class ProcessEngine:
 		a = (action or "").strip()
 		if int(doc.docstatus or 0) == 2:
 			return {"ok": False, "status": doc.status, "docstatus": int(doc.docstatus or 0), "message": "Dokument ist storniert"}
+		if a == ACTION_START and doc.doctype == automatic.INSTANCE and not self.is_temporal_backend(doc):
+			if actor and actor != frappe.session.user:
+				raise frappe.PermissionError
+			started = automatic.start(doc.name)
+			return {"ok": True, "status": started.status, "docstatus": 0}
 		if is_status_action(a):
 			target = get_target_status((doc.status or "").strip(), a)
 			if not target:
@@ -621,6 +629,8 @@ class ProcessEngine:
 	def _run_task_action(self, doc: Document, action: str, payload: dict[str, Any]) -> dict:
 		doc.flags.from_temporal_activity = True
 		row = self.get_task_row(doc, payload.get("row_name") or payload.get("aufgabe_row_name"))
+		if automatic.enabled(self, doc, row):
+			frappe.throw(_("Automatische Aufgaben erlauben keine manuellen Aktionen."))
 		handler = self._get_task_handler(row)
 		res: dict[str, Any] = {}
 		if action == ACTION_SET_TASK_STATUS:
@@ -809,6 +819,8 @@ class ProcessEngine:
 
 	def _read_todo_statuses(self, doc: Document) -> None:
 		for row in doc.get(self.config.task_fieldname) or []:
+			if automatic.enabled(self, doc, row):
+				continue
 			todo_name = (row.todo or "").strip()
 			if todo_name and self._is_task_unlocked(doc, row):
 				todo_status = frappe.db.get_value("ToDo", todo_name, "status")
@@ -818,7 +830,7 @@ class ProcessEngine:
 					row.status = TODO_STATUS_OFFEN
 
 	def _sync_todo_from_row(self, doc: Document, row) -> None:
-		if not doc.name:
+		if not doc.name or automatic.enabled(self, doc, row):
 			return
 		todo_name = (row.todo or "").strip()
 		todo_doc = frappe.get_doc("ToDo", todo_name) if todo_name and frappe.db.exists("ToDo", todo_name) else None
@@ -908,6 +920,8 @@ class ProcessEngine:
 		if doc.is_new() and not frappe.db.exists(doc.doctype, doc.name):
 			return
 		for row in doc.get(self.config.task_fieldname) or []:
+			if automatic.enabled(self, doc, row):
+				continue
 			if not self._task_visible(doc, row):
 				continue
 			handler = self._get_task_handler(row)
@@ -944,6 +958,8 @@ class ProcessEngine:
 		while progressed and guard < 50:
 			progressed, guard = False, guard + 1
 			for row in rows:
+				if automatic.enabled(self, doc, row):
+					continue
 				handler = self._get_task_handler(row)
 				if not getattr(handler, "is_auto", False):
 					continue

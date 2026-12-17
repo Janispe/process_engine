@@ -267,6 +267,14 @@ class ManualCheckTaskHandler(BaseTaskHandler):
 
 
 class PythonActionTaskHandler(BaseTaskHandler):
+	# Explicit opt-in for repeatable computations. Adapted from PR #2 (473def83).
+	supports_background_execution = False
+
+	def calculate(self, inputs: dict, config: dict) -> dict:
+		"""Return declared outputs only. No I/O, identity changes or side effects."""
+		raise NotImplementedError
+
+
 	task_type = TASK_TYPE_PYTHON_ACTION
 
 	def config_schema(self) -> dict | None:

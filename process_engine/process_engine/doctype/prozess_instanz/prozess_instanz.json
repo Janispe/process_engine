@@ -20,6 +20,7 @@
   "temporal_synced_at",
   "section_lifecycle",
   "started_at",
+  "started_by",
   "completed_at",
   "section_progress",
   "progress_html",
@@ -44,6 +45,7 @@
   "amended_from"
  ],
  "fields": [
+  {"fieldname": "started_by", "fieldtype": "Data", "label": "Gestartet von", "read_only": 1, "no_copy": 1},
   {"fieldname": "section_typ", "fieldtype": "Section Break", "label": "Prozess-Typ"},
   {"fieldname": "prozess_typ", "fieldtype": "Link", "options": "Prozess Typ", "label": "Prozess-Typ", "reqd": 1, "in_list_view": 1, "in_standard_filter": 1},
   {"fetch_from": "prozess_typ.label", "fieldname": "label_cached", "fieldtype": "Data", "label": "Label", "read_only": 1, "in_list_view": 1},

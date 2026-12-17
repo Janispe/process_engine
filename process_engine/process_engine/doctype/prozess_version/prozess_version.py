@@ -36,6 +36,10 @@ class ProzessVersion(Document):
 		self._sync_declared_outputs()
 		self._validate_active_uniqueness()
 		self._validate_schritt_io()
+		if any(step.get("automatisch") for step in self.schritte or []):
+			from process_engine.process_engine.processes.automatic import validate_definition
+
+			validate_definition(self, self._get_runtime_config())
 
 	def on_trash(self) -> None:
 		# Phase 10: Laufzeit-Aufgaben lesen ihre Config live aus der referenzierten
@@ -182,6 +186,7 @@ class ProzessVersion(Document):
 					(s.get("task_type") or "").strip(),
 					(s.get("handler_key") or "").strip(),
 					int(s.get("pflicht") or 0),
+					int(s.get("automatisch") or 0),
 					(s.get("sichtbar_fuer_prozess_typ") or "").strip(),
 					(s.get("dokument_typ_tag") or "").strip(),
 					(s.get("print_format") or "").strip(),

@@ -54,3 +54,7 @@ doctype_js = {
 #         "consumer_app.process_definitions.foo.get_foo_runtime",
 #     ]
 process_engine_runtimes = []
+
+scheduler_events = {
+	"cron": {"*/5 * * * *": ["process_engine.process_engine.processes.automatic.sweep"]},
+}
