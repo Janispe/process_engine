@@ -81,8 +81,11 @@ def definition(doc):
 		value = doc.get(key)
 		field = doc.meta.get_field(key)
 		if key in OBJECTS:
-			value = parse(value) if value and value.strip() else ({} if key == "konfig_json" else None)
-			require(isinstance(value, dict) or (value is None and key != "konfig_json"), f"Invalid object in {key}")
+			if value and value.strip():
+				value = parse(value)
+				require(isinstance(value, dict), f"Invalid object in {key}")
+			else:
+				value = {} if key == "konfig_json" else None
 		elif field.fieldtype in ("Int", "Check"):
 			value = int(value or 0)
 		elif field.fieldtype == "Float":
@@ -92,8 +95,12 @@ def definition(doc):
 		else:
 			value = value or ""
 		data[key] = value
-	if doc.doctype == STEP and int(doc.get("automatisch") or 0):
-		data["automatisch"] = 1
+	if doc.doctype == STEP:
+		# Match ProzessVersion._normalize_rows even for locked legacy rows.
+		inline = data["konfig_json"].pop("handler_key", None)
+		data["handler_key"] = data["handler_key"].strip() or (inline or "").strip()
+		if int(doc.get("automatisch") or 0):
+			data["automatisch"] = 1
 	for table in TABLES.get(doc.doctype, "").split():
 		data[table] = [definition(row) for row in doc.get(table) or []]
 	return data

@@ -5,6 +5,7 @@ from pathlib import Path
 import frappe
 
 from ..processes import ProcessPluginRegistry, ProcessRuntimeConfig, ensure_process_runtimes_registered
+from ..processes.engine import _PROCESS_RUNTIMES
 from ..processes.task_registry import TaskHandlerContext
 from .schema import (
 	TYPE, VERSION, canonical, child, definition, digest, envelope, fields, parse, require, root, segment,
@@ -73,11 +74,43 @@ def _conflict(doctype, key, record, diagnostics):
 	return False
 
 
+def _check_trigger_ids(pending):
+	"""Reserve active trigger IDs using the same trimmed pairs as triggers._iter_triggers."""
+	incoming = [
+		row for doc, _ in pending if doc.doctype == TYPE and doc.is_active for row in doc.triggers
+	]
+	if not incoming:
+		return
+
+	def pair(row):
+		return (row.source_doctype or "").strip(), (row.key or "").strip()
+
+	# _runtime registered code runtimes during preflight. Read active DB rows
+	# directly so a temporarily missing plugin cannot hide an occupied ID.
+	taken = {pair(row) for config in _PROCESS_RUNTIMES.values() for row in config.triggers or ()}
+	active = frappe.get_all(TYPE, filters={"is_active": 1}, pluck="name")
+	if active:
+		rows = frappe.get_all(
+			"Prozess Trigger Definition",
+			filters={"parenttype": TYPE, "parentfield": "triggers", "parent": ["in", active]},
+			fields=["source_doctype", "key"],
+		)
+		taken.update(pair(row) for row in rows)
+	for row in incoming:
+		source, key = pair(row)
+		require(source and key, "Empty trigger source or key")
+		require((source, key) not in taken, f"Duplicate trigger: {source}::{key}")
+		taken.add((source, key))
+
+
 def _plan(app, diagnostics):
 	base = root(app)
 	pending = []
 	seen = set()
 	types = set()
+	for version in base.glob("*/versions/*.json"):
+		folder = child(base, segment(version.parent.parent.name))
+		require(child(folder, "type.json").is_file(), f"Missing type.json for {folder.name}")
 	for path in sorted(base.glob("*/type.json")):
 		name = segment(path.parent.name)
 		require(name.casefold() not in types, "Duplicate type name")
@@ -106,6 +139,7 @@ def _plan(app, diagnostics):
 				_conflict(VERSION, key, version, diagnostics)
 			else:
 				pending.append((doc, version))
+	_check_trigger_ids(pending)
 	return pending
 
 

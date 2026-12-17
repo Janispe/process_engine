@@ -9,6 +9,8 @@ from frappe.tests.utils import FrappeTestCase
 
 from ..doctype.prozess_version.prozess_version import ProzessVersion
 from ..processes import ProcessPluginRegistry
+from ..processes.engine import ProcessRuntimeConfig, ProcessTrigger, _PROCESS_RUNTIMES
+from ..processes.triggers import add_to_boot, get_triggers_for_source
 from ..processes.task_registry import ManualCheckTaskHandler
 from .export import export_type
 from .loader import import_definitions
@@ -233,3 +235,99 @@ class TestDefinitions(FrappeTestCase):
 		self.assertEqual(definition(step)["automatisch"], 1)
 		if frappe.get_meta(STEP).has_field("automatisch"):
 			self.assertEqual(fields(STEP, definition(step))["automatisch"], 1)
+
+	def test_pending_trigger_collision_before_first_insert(self):
+		first, last = self.docs
+		first[0].append("triggers", {"source_doctype": "User", "key": " measure ", "button_label": "One"})
+		self.write(first[0].name1, definition(first[0]))
+		with patch.object(type(first[0]), "insert", side_effect=AssertionError("premature write")):
+			with self.assertRaisesRegex(ValueError, "Duplicate trigger: User::measure"):
+				import_definitions(APP)
+		for typ, version in (first, last):
+			self.assertFalse(frappe.db.exists(TYPE, typ.name1))
+			self.assertFalse(frappe.db.exists(VERSION, version.version_key))
+
+	def test_existing_database_trigger_survives_collision(self):
+		local, _ = sample("local_" + uuid4().hex[:8])
+		local.append("triggers", {"source_doctype": "User", "key": " measure ", "button_label": "Local"})
+		local.insert()
+		with self.assertRaisesRegex(ValueError, "Duplicate trigger: User::measure"):
+			import_definitions(APP)
+		self.assertFalse(frappe.db.exists(TYPE, self.names[0]))
+		self.assertFalse(frappe.db.exists(TYPE, self.names[1]))
+		self.assertIn("Local", [row["button_label"] for row in get_triggers_for_source("User")])
+		boot = {}
+		add_to_boot(boot)
+		self.assertIn("User", boot["process_engine_source_doctypes"])
+
+	def test_code_trigger_and_deferred_type(self):
+		config = ProcessRuntimeConfig(
+			doctype="Prozess Instanz", process_version_doctype=VERSION, process_step_doctype=STEP,
+			default_process_type="Beide", triggers=(ProcessTrigger("measure", "User", "Registered"),),
+		)
+		with patch.dict(_PROCESS_RUNTIMES, {"test.runtime": config}):
+			with self.assertRaisesRegex(ValueError, "Duplicate trigger: User::measure"):
+				import_definitions(APP)
+			self.assertIn("Registered", [row["button_label"] for row in get_triggers_for_source("User")])
+			# The conflicting file is now deferred. Its trigger must not be reserved.
+			typ, _ = self.docs[1]
+			typ.is_active = 0
+			typ.insert()
+			self.assertEqual(import_definitions(APP), 2)
+			self.assertFalse(frappe.get_doc(TYPE, typ.name1).is_active)
+
+	def test_orphan_in_mixed_package(self):
+		(self.base / self.names[-1] / "type.json").unlink()
+		with patch.object(type(self.docs[0][0]), "insert", side_effect=AssertionError("premature write")):
+			with self.assertRaisesRegex(ValueError, "Missing type.json"):
+				import_definitions(APP)
+		for typ, version in self.docs:
+			self.assertFalse(frappe.db.exists(TYPE, typ.name1))
+			self.assertFalse(frappe.db.exists(VERSION, version.version_key))
+
+	def test_null_condition_never_matches_blank(self):
+		typ, version = self.docs[-1]
+		row = typ.triggers[0]
+		row.visibility_when = "  "
+		self.assertIsNone(definition(row)["visibility_when"])
+		row.visibility_when = " null "
+		with self.assertRaisesRegex(ValueError, "Invalid object in visibility_when"):
+			definition(typ)
+		step = version.schritte[0]
+		step.freigabe_wenn = "null"
+		with self.assertRaisesRegex(ValueError, "Invalid object in freigabe_wenn"):
+			definition(version)
+		# A malformed local trigger conflicts with the blank incoming condition.
+		row.visibility_when = ""
+		typ.insert()
+		frappe.db.set_value(row.doctype, row.name, "visibility_when", "null")
+		with self.assertRaisesRegex(ValueError, "Invalid object in visibility_when"):
+			export_type(APP, typ.name1)
+		self.assertEqual(import_definitions(APP), 2)
+		self.assertFalse(frappe.db.exists(VERSION, version.version_key))
+
+	def test_stored_inline_keys_round_trip_without_source_edits(self):
+		typ, version = self.docs[-1]
+		original = self.files()
+		frappe.db.savepoint("legacy_source")
+		typ.insert()
+		version.insert()
+		step = version.schritte[0]
+		for explicit, inline in (("test.read", "stale"), ("", "test.read")):
+			raw = canonical({"handler_key": inline, "scale": {"values": [1, 2]}})
+			frappe.db.set_value(STEP, step.name, {"handler_key": explicit, "konfig_json": raw})
+			for path in original:
+				if path.parts[0] == typ.name1:
+					(self.base / path).unlink()
+			self.assertEqual(export_type(APP, typ.name1, version.version_key), 2)
+			self.assertEqual(self.files(), original)
+			stored = frappe.get_doc(VERSION, version.name).schritte[0]
+			self.assertEqual(stored.konfig_json, raw)
+			self.assertEqual(stored.handler_key or "", explicit)
+		frappe.db.rollback(save_point="legacy_source")
+		self.assertEqual(import_definitions(APP), 4)
+		for path in original:
+			if path.parts[0] == typ.name1:
+				(self.base / path).unlink()
+		self.assertEqual(export_type(APP, typ.name1, version.version_key), 2)
+		self.assertEqual(self.files(), original)
