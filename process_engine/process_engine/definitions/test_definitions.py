@@ -73,6 +73,9 @@ class TestDefinitions(FrappeTestCase):
 		self.enterContext(patch.dict(ProcessPluginRegistry._custom_handlers, {"test.read": Measurement()}))
 		self.names = ["editorial_" + uuid4().hex[:8], "sensor_" + uuid4().hex[:8]]
 		self.docs = [sample(name, bool(i)) for i, name in enumerate(self.names)]
+		# Frappe can retain other tests' documents until class teardown.
+		self.trigger_key = "measure_" + self.names[1]
+		self.docs[1][0].triggers[0].key = self.trigger_key
 		for typ, version in self.docs:
 			self.write(typ.name1, definition(typ))
 			self.write(typ.name1, definition(version), True)
@@ -238,10 +241,10 @@ class TestDefinitions(FrappeTestCase):
 
 	def test_pending_trigger_collision_before_first_insert(self):
 		first, last = self.docs
-		first[0].append("triggers", {"source_doctype": "User", "key": " measure ", "button_label": "One"})
+		first[0].append("triggers", {"source_doctype": "User", "key": f" {self.trigger_key} ", "button_label": "One"})
 		self.write(first[0].name1, definition(first[0]))
 		with patch.object(type(first[0]), "insert", side_effect=AssertionError("premature write")):
-			with self.assertRaisesRegex(ValueError, "Duplicate trigger: User::measure"):
+			with self.assertRaisesRegex(ValueError, f"Duplicate trigger: User::{self.trigger_key}"):
 				import_definitions(APP)
 		for typ, version in (first, last):
 			self.assertFalse(frappe.db.exists(TYPE, typ.name1))
@@ -249,9 +252,9 @@ class TestDefinitions(FrappeTestCase):
 
 	def test_existing_database_trigger_survives_collision(self):
 		local, _ = sample("local_" + uuid4().hex[:8])
-		local.append("triggers", {"source_doctype": "User", "key": " measure ", "button_label": "Local"})
+		local.append("triggers", {"source_doctype": "User", "key": f" {self.trigger_key} ", "button_label": "Local"})
 		local.insert()
-		with self.assertRaisesRegex(ValueError, "Duplicate trigger: User::measure"):
+		with self.assertRaisesRegex(ValueError, f"Duplicate trigger: User::{self.trigger_key}"):
 			import_definitions(APP)
 		self.assertFalse(frappe.db.exists(TYPE, self.names[0]))
 		self.assertFalse(frappe.db.exists(TYPE, self.names[1]))
@@ -263,10 +266,10 @@ class TestDefinitions(FrappeTestCase):
 	def test_code_trigger_and_deferred_type(self):
 		config = ProcessRuntimeConfig(
 			doctype="Prozess Instanz", process_version_doctype=VERSION, process_step_doctype=STEP,
-			default_process_type="Beide", triggers=(ProcessTrigger("measure", "User", "Registered"),),
+			default_process_type="Beide", triggers=(ProcessTrigger(self.trigger_key, "User", "Registered"),),
 		)
 		with patch.dict(_PROCESS_RUNTIMES, {"test.runtime": config}):
-			with self.assertRaisesRegex(ValueError, "Duplicate trigger: User::measure"):
+			with self.assertRaisesRegex(ValueError, f"Duplicate trigger: User::{self.trigger_key}"):
 				import_definitions(APP)
 			self.assertIn("Registered", [row["button_label"] for row in get_triggers_for_source("User")])
 			# The conflicting file is now deferred. Its trigger must not be reserved.
