@@ -60,8 +60,6 @@ def _validate(doc, record, runtime=None):
 
 
 def _conflict(doctype, key, record, diagnostics):
-	if not frappe.db.exists(doctype, key):
-		return False
 	site = frappe.get_doc(doctype, key)
 	try:
 		actual = digest(definition(site))
@@ -79,14 +77,18 @@ def _plan(app, diagnostics):
 	base = root(app)
 	pending = []
 	seen = set()
+	types = set()
 	for path in sorted(base.glob("*/type.json")):
 		name = segment(path.parent.name)
+		require(name.casefold() not in types, "Duplicate type name")
+		types.add(name.casefold())
 		folder = child(base, name)
 		typ, record = _read(child(folder, "type.json"), app, name, TYPE)
 		_validate(typ, record)
 		runtime = _runtime(typ)
-		blocked = _conflict(TYPE, name, record, diagnostics)
-		if not blocked and not frappe.db.exists(TYPE, name):
+		exists = frappe.db.exists(TYPE, name)
+		blocked = exists and _conflict(TYPE, name, record, diagnostics)
+		if not exists:
 			pending.append((typ, record))
 		marked = False
 		versions = child(folder, "versions")
@@ -131,10 +133,10 @@ def import_definitions(app):
 			require(digest(definition(stored)) == record["sha256"], "Stored definition changed")
 			if doc.doctype == VERSION:
 				require(not stored.is_active and not stored.wurde_aktiviert, "Unexpected activation")
+		_log(diagnostics)
 	except Exception as exc:
 		frappe.db.rollback(save_point=savepoint)
 		diagnostics.append({"event": "failed", "app": app, "error": type(exc).__name__})
 		_log(diagnostics)
 		raise
-	_log(diagnostics)
 	return len(pending)

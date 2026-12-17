@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from datetime import date
 from pathlib import Path
 
 import frappe
@@ -80,8 +81,8 @@ def definition(doc):
 		value = doc.get(key)
 		field = doc.meta.get_field(key)
 		if key in OBJECTS:
-			value = parse(value) if value else ({} if key == "konfig_json" else None)
-			require(value is None or isinstance(value, dict), f"Invalid object in {key}")
+			value = parse(value) if value and value.strip() else ({} if key == "konfig_json" else None)
+			require(isinstance(value, dict) or (value is None and key != "konfig_json"), f"Invalid object in {key}")
 		elif field.fieldtype in ("Int", "Check"):
 			value = int(value or 0)
 		elif field.fieldtype == "Float":
@@ -91,7 +92,7 @@ def definition(doc):
 		else:
 			value = value or ""
 		data[key] = value
-	if doc.doctype == STEP and doc.get("automatisch"):
+	if doc.doctype == STEP and int(doc.get("automatisch") or 0):
 		data["automatisch"] = 1
 	for table in TABLES.get(doc.doctype, "").split():
 		data[table] = [definition(row) for row in doc.get(table) or []]
@@ -106,7 +107,10 @@ def fields(doctype, data):
 	tables = set(TABLES.get(doctype, "").split())
 	result = {}
 	if doctype == STEP and "automatisch" in data:
-		require(data["automatisch"] == 1 and meta.has_field("automatisch"), "Unsupported automatisch opt-in")
+		require(
+			type(data["automatisch"]) is int and data["automatisch"] == 1 and meta.has_field("automatisch"),
+			"Unsupported automatisch opt-in",
+		)
 		result["automatisch"] = 1
 	for key in keys:
 		value = data[key]
@@ -120,8 +124,6 @@ def fields(doctype, data):
 			require(type(value) in (float, int), f"Invalid {key}")
 		elif field.fieldtype == "Date":
 			if value is not None:
-				from datetime import date
-
 				require(date.fromisoformat(value).isoformat() == value, f"Invalid {key}")
 		else:
 			require(isinstance(value, str), f"Invalid {key}")

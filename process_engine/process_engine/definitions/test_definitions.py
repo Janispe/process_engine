@@ -183,3 +183,45 @@ class TestDefinitions(FrappeTestCase):
 			with self.assertRaises(ValueError):
 				fields(STEP, {**step, "automatisch": 1})
 		self.assertNotEqual(digest(data), digest({**data, "schritte": data["schritte"][::-1]}))
+
+	def test_conflict_does_not_block_independent_type(self):
+		first, second = self.docs
+		first[0].label = "Local label"
+		first[0].insert()
+		self.assertEqual(import_definitions(APP), 2)
+		self.assertFalse(frappe.db.exists(VERSION, first[1].version_key))
+		self.assertTrue(frappe.db.exists(VERSION, second[1].version_key))
+		self.assertEqual(frappe.get_doc(TYPE, first[0].name).label, "Local label")
+
+	def test_missing_plugin_before_any_insert(self):
+		with patch.dict(ProcessPluginRegistry._custom_handlers, {"test.read": None}):
+			with self.assertRaisesRegex(ValueError, "Missing plugin"):
+				import_definitions(APP)
+		self.assertFalse(frappe.db.exists(TYPE, self.names[0]))
+
+	def test_paths_permissions_and_export_protection(self):
+		with self.assertRaises(ValueError):
+			export_type(APP, "../outside")
+		with patch.object(frappe, "only_for", side_effect=frappe.PermissionError):
+			with self.assertRaises(frappe.PermissionError):
+				export_type(APP, self.names[0])
+			with self.assertRaises(frappe.PermissionError):
+				import_definitions(APP)
+		import_definitions(APP)
+		before = self.files()
+		with self.assertRaisesRegex(ValueError, "overwrite"):
+			export_type(APP, self.names[0])
+		self.assertEqual(before, self.files())
+
+	def test_opt_in_and_metadata(self):
+		step = self.docs[0][1].schritte[0]
+		before = definition(step)
+		step.name = uuid4().hex
+		step.idx = 123
+		step.modified = "2001-01-01"
+		step.owner = "test"
+		self.assertEqual(definition(step), before)
+		step.automatisch = 1
+		self.assertEqual(definition(step)["automatisch"], 1)
+		if frappe.get_meta(STEP).has_field("automatisch"):
+			self.assertEqual(fields(STEP, definition(step))["automatisch"], 1)
