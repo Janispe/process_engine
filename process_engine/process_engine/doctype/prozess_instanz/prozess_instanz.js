@@ -45,7 +45,7 @@ frappe.ui.form.on("Prozess Instanz", {
 			if (field) {
 				field.$wrapper.html(
 					frm.doc.prozess_version
-						? `<p class="text-muted">${__("Aktive Version {0} — der Prozess startet beim Speichern.", [
+						? `<p class="text-muted">${__("Aktive Version {0} — beim Speichern entsteht ein Entwurf.", [
 								frappe.utils.escape_html(frm.doc.prozess_version),
 						  ])}</p>`
 						: `<p class="text-muted">${__("Bitte einen Prozess-Typ wählen.")}</p>`
@@ -60,6 +60,28 @@ frappe.ui.form.on("Prozess Instanz", {
 				field.$wrapper.html(`<p class="text-muted">${__("Noch keine Prozess Version zugeordnet.")}</p>`);
 			}
 			return;
+		}
+		if (!frm.doc.docstatus && frm.doc.orchestrator_backend !== "temporal" && frm.perm[0].write) {
+			const run = async (method, args) => {
+				if (frm.is_dirty()) return frappe.msgprint(__("Bitte zuerst speichern."));
+				await frappe.call({ method: "process_engine.process_engine." + method, args, freeze: true });
+				await frm.reload_doc();
+			};
+			if (frm.doc.status === "Entwurf") {
+				frm.add_custom_button(__("Starten"), () =>
+					run("doctype.prozess_instanz.prozess_instanz.dispatch_workflow_action",
+						{ docname: frm.doc.name, action: "start" }));
+			}
+			for (const row of frm.doc.aufgaben || []) {
+				if (frm.doc.status !== "In Bearbeitung" || row.auto_state !== "Fehler") continue;
+				const takeover = row.auto_actor !== frappe.session.user;
+				const action = takeover ? __("Übernehmen und wiederholen") : __("Wiederholen");
+				frm.add_custom_button(action + " · " + row.step_key, () =>
+					frappe.prompt([{ fieldname: "reason", fieldtype: "Small Text", label: __("Begründung"), reqd: 1 }],
+						({ reason }) => run("processes.automatic.retry",
+							{ name: frm.doc.name, row_name: row.name, reason, takeover: Number(takeover) }),
+						action, action));
+			}
 		}
 		await _pe_render_instance_view(frm);
 	},

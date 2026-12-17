@@ -11,6 +11,7 @@
   "parent_step_key",
   "titel",
   "task_type",
+  "automatisch",
   "handler_key",
   "pflicht",
   "sichtbar_fuer_prozess_typ",
@@ -26,6 +27,7 @@
   "editor_y"
  ],
  "fields": [
+  {"fieldname": "automatisch", "fieldtype": "Check", "label": "Automatisch", "default": "0"},
   {
    "fieldname": "reihenfolge",
    "fieldtype": "Int",

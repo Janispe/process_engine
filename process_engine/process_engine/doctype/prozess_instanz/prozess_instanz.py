@@ -6,6 +6,7 @@ import frappe
 from frappe import _
 
 from process_engine.process_engine.processes import BaseProcessDocument, ProcessEngine
+from process_engine.process_engine.processes import automatic
 from process_engine.process_engine.processes.instance_titles import build_instance_title
 
 
@@ -247,6 +248,9 @@ def get_task_runtime_actions(docname: str, include_state: int = 0) -> dict:
 			continue
 		if include_state:
 			states[row.name] = engine._is_task_unlocked(doc, row)
+		if automatic.enabled(engine, doc, row):
+			result[row.name] = []
+			continue
 		try:
 			descriptors = engine._get_task_handler(row).runtime_actions(ctx, doc, row) or []
 		except Exception:
