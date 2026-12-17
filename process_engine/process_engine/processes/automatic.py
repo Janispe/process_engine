@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import frappe
 from frappe import _
-from frappe.utils import add_to_date, get_datetime, now_datetime
+from frappe.utils import add_to_date, get_datetime, getdate, now_datetime
 
 from .task_registry import PythonActionTaskHandler, extract_task_config, step_handler_key
 
@@ -90,11 +90,17 @@ def _locked(name):
 
 
 def start(name):
+	from .engine import ProcessEngine
+
 	doc = _locked(name)
 	actor = frappe.session.user
 	_authorize(doc, actor)
 	if doc.docstatus or doc.status != "Entwurf" or doc.started_by or doc.orchestrator_backend != "local":
 		frappe.throw(_("Nur gespeicherte Entwürfe können gestartet werden."))
+	# Drafts can outlive the version that was active when they were created.
+	version = frappe.get_doc("Prozess Version", doc.prozess_version, for_update=True)
+	if not version.is_active or not ProcessEngine._valid_on(version, getdate()):
+		frappe.throw(_("Prozessversion {0} ist nicht aktiv oder nicht gültig.").format(version.name))
 	doc.flags.explicit_start = _INTERNAL
 	doc.status = "In Bearbeitung"
 	doc.started_by = actor
@@ -166,11 +172,16 @@ def prepare(engine, doc):
 			if row.auto_state:
 				frappe.throw(_("Automatische Aufgabe darf nicht umgewidmet werden."))
 			continue
+		# The version owns this flag even for client-supplied rows and on submit.
+		row.pflicht = step.pflicht
 		if not internal:
 			data, prior = _payload(doc), _payload(old)
-			for key in _ports(version, step, "payload_output"):
+			protected = _ports(version, step, "payload_output")
+			if before and before.auto_state == DONE:
+				protected.update(_ports(version, step, "payload_input"))
+			for key in protected:
 				if (key in data) != (key in prior) or json.dumps(data.get(key)) != json.dumps(prior.get(key)):
-					frappe.throw(_("Geschützte Ausgabe: {0}").format(key))
+					frappe.throw(_("Geschütztes Prozessfeld: {0}").format(key))
 			if row.status != (before.status if before else "Offen"):
 				frappe.throw(_("Automatische Aufgabe ist schreibgeschützt."))
 			for field in ("erfuellt", "erfuellt_am", "erfuellt_von", "result_json", "todo"):

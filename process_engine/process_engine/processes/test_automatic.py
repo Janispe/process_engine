@@ -9,12 +9,12 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
-from frappe.utils import add_to_date, now_datetime
+from frappe.utils import add_days, add_to_date, now_datetime, today
 
 from . import automatic as jobs
 from .engine import ProcessEngine, ProcessPluginRegistry
 from .task_registry import PythonActionTaskHandler
-from ..doctype.prozess_version.prozess_version import activate_version
+from ..doctype.prozess_version.prozess_version import activate_version, duplicate_version
 
 
 class Checksum(PythonActionTaskHandler):
@@ -72,7 +72,7 @@ class TestAutomatic(TestCase):
 		self.created.append((doc.doctype, doc.name))
 		return doc
 
-	def fixture(self, average=False):
+	def fixture(self, average=False, *, supplied=False):
 		key = "calc_" + uuid4().hex[:12]
 		self.handler = Average() if average else Checksum()
 		ProcessPluginRegistry.register_custom_handler(key, self.handler)
@@ -82,7 +82,7 @@ class TestAutomatic(TestCase):
 		})
 		step = {
 			"step_key": "compute", "titel": "Compute", "task_type": "python_action",
-			"handler_key": key, "automatisch": 1, "sichtbar_fuer_prozess_typ": "Beide",
+			"handler_key": key, "automatisch": 1, "pflicht": 1, "sichtbar_fuer_prozess_typ": "Beide",
 		}
 		specs = [
 			{"fieldname": field, "fieldtype": "Float" if average else "Data", "label": field}
@@ -103,6 +103,10 @@ class TestAutomatic(TestCase):
 		doc = self.insert({
 			"doctype": jobs.INSTANCE, "prozess_typ": typ.name, "prozess_version": version.name,
 			"payload_json": json.dumps(payload),
+			"aufgaben": [{
+				"step_key": "compute", "aufgabe": "Compute", "task_type": "python_action",
+				"handler_key": key, "pflicht": 0, "status": "Offen",
+			}] if supplied else [],
 		})
 		self.name = doc.name
 		self.row_name = next(row.name for row in doc.aufgaben if row.step_key == "compute")
@@ -376,3 +380,84 @@ class TestAutomatic(TestCase):
 		self.assertEqual(row.auto_state, jobs.FAILED)
 		self.assertEqual(row.auto_attempts, jobs.MAX_ATTEMPTS)
 		self.assertFalse(row.erfuellt)
+
+	def assert_start_rejected(self, name):
+		self.queue.reset_mock()
+		with self.assertRaisesRegex(frappe.ValidationError, "nicht aktiv oder nicht gültig"):
+			jobs.start(name)
+		frappe.db.commit()
+		self.queue.assert_not_called()
+		draft = frappe.get_doc(jobs.INSTANCE, name)
+		self.assertEqual(draft.status, "Entwurf")
+		self.assertFalse(draft.started_at or draft.started_by)
+		self.assertFalse(draft.aufgaben[0].auto_state)
+
+	def test_replaced_version_blocks_draft_but_preserves_running_instance(self):
+		running = self.fixture()
+		self.start()
+		draft = self.insert({
+			"doctype": jobs.INSTANCE, "prozess_typ": running.prozess_typ,
+			"prozess_version": running.prozess_version, "payload_json": running.payload_json,
+		})
+		replacement = duplicate_version(running.prozess_version)
+		self.created.append(("Prozess Version", replacement))
+		activate_version(replacement)
+		frappe.db.commit()
+		self.assert_start_rejected(draft.name)
+		doc, row = self.run_job()
+		self.assertEqual(doc.prozess_version, running.prozess_version)
+		self.assertEqual(row.auto_state, jobs.DONE)
+
+	def test_start_checks_current_inclusive_date_window(self):
+		doc = self.fixture()
+		day = today()
+		for start, end in ((None, add_days(day, -1)), (add_days(day, 1), None)):
+			frappe.db.set_value("Prozess Version", doc.prozess_version, {"gueltig_ab": start, "gueltig_bis": end})
+			self.assert_start_rejected(doc.name)
+		frappe.db.set_value("Prozess Version", doc.prozess_version, {"gueltig_ab": day, "gueltig_bis": day})
+		self.start()
+		self.queue.assert_called_once_with(doc.name, self.row_name)
+
+	def test_completed_inputs_are_immutable_but_unrelated_fields_remain_editable(self):
+		self.fixture()
+		self.start()
+		doc, row = self.run_job()
+		self.assertEqual(row.auto_state, jobs.DONE)
+		for change in ({"source_text": "changed"}, {}):
+			doc, row = self.load()
+			doc.payload_json = json.dumps({**change, "checksum": doc.payload("checksum")})
+			with self.assertRaisesRegex(frappe.ValidationError, "source_text"):
+				doc.save()
+			frappe.db.rollback()
+		doc, row = self.load()
+		doc.payload_set("notes", "checked")
+		doc.save()
+		frappe.db.commit()
+		doc, row = self.load()
+		self.assertEqual(doc.payload("notes"), "checked")
+		self.assertEqual(doc.payload("source_text"), "example")
+		self.assertEqual(doc.payload("checksum"), sha256(b"example").hexdigest())
+		self.assertTrue(row.erfuellt)
+
+	def test_mandatory_calculation_cannot_be_downgraded_to_complete(self):
+		self.fixture(supplied=True)
+		self.assertEqual(self.load()[1].pflicht, 1)
+		self.start()
+		with patch.object(self.handler, "calculate", return_value={}):
+			doc, row = self.run_job()
+		self.assertEqual(row.auto_state, jobs.FAILED)
+		row.pflicht = 0
+		doc.save()
+		frappe.db.commit()
+		doc, row = self.load()
+		self.assertEqual(row.pflicht, 1)
+		row.pflicht = 0
+		doc.status = "Abgeschlossen"
+		with self.assertRaisesRegex(frappe.ValidationError, "Pflichtaufgabe"):
+			doc.save()
+		frappe.db.rollback()
+		jobs.retry(self.name, self.row_name, "verified")
+		frappe.db.commit()
+		doc, row = self.run_job()
+		self.assertEqual(row.auto_state, jobs.DONE)
+		self.assertFalse(ProcessEngine.for_instance(doc).validate_completion(doc).blockers)
