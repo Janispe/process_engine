@@ -6,7 +6,7 @@ from typing import Callable, Any
 
 import frappe
 from frappe import _
-from . import automatic, conditions
+from . import automatic, conditions, deadlines
 from frappe.model.document import Document
 from frappe.utils import add_days, get_datetime, getdate, now_datetime, today
 
@@ -392,6 +392,7 @@ class ProcessEngine:
 				seen.add(key)
 		for fn in self.config.validators:
 			fn(doc)
+		deadlines.prepare(self, doc)
 		self._read_todo_statuses(doc)
 		for fn in self.config.update_hooks:
 			fn(doc)
@@ -401,6 +402,7 @@ class ProcessEngine:
 		self._sync_task_fulfillment_state(doc)
 		self._run_auto_steps(doc)
 		self._sync_task_fulfillment_state(doc)
+		deadlines.sync(self, doc)
 		self._sync_runtime_timestamps(doc)
 		# Hooks and fulfillment checks can change both conditions and predecessors.
 		for row in doc.get(self.config.task_fieldname) or []:
@@ -416,6 +418,7 @@ class ProcessEngine:
 	def on_update(self, doc: Document) -> None:
 		self._ensure_todos_if_started(doc)
 		automatic.enqueue_ready(self, doc)
+		deadlines.enqueue_ready(doc)
 		if (doc.get(self.config.status_fieldname) or "").strip() in {
 			STATUS_ABSCHLUSSPRUEFUNG,
 			STATUS_ABGESCHLOSSEN,
@@ -629,7 +632,7 @@ class ProcessEngine:
 	def _run_task_action(self, doc: Document, action: str, payload: dict[str, Any]) -> dict:
 		doc.flags.from_temporal_activity = True
 		row = self.get_task_row(doc, payload.get("row_name") or payload.get("aufgabe_row_name"))
-		if automatic.enabled(self, doc, row):
+		if row.task_type == deadlines.WAIT or automatic.enabled(self, doc, row):
 			frappe.throw(_("Automatische Aufgaben erlauben keine manuellen Aktionen."))
 		handler = self._get_task_handler(row)
 		res: dict[str, Any] = {}
@@ -819,7 +822,7 @@ class ProcessEngine:
 
 	def _read_todo_statuses(self, doc: Document) -> None:
 		for row in doc.get(self.config.task_fieldname) or []:
-			if automatic.enabled(self, doc, row):
+			if row.task_type == deadlines.WAIT or automatic.enabled(self, doc, row):
 				continue
 			todo_name = (row.todo or "").strip()
 			if todo_name and self._is_task_unlocked(doc, row):
@@ -834,16 +837,24 @@ class ProcessEngine:
 			return
 		todo_name = (row.todo or "").strip()
 		todo_doc = frappe.get_doc("ToDo", todo_name) if todo_name and frappe.db.exists("ToDo", todo_name) else None
-		if not self._is_task_unlocked(doc, row):
+		is_wait = row.task_type == deadlines.WAIT
+		if todo_doc and (todo_doc.reference_type != doc.doctype or todo_doc.reference_name != doc.name):
+			frappe.throw(_("ToDo gehört nicht zu dieser Instanz."))
+		if is_wait and row.wait_state in ("cancelled", "blocked", "done"):
+			if todo_doc:
+				target = "Closed" if row.wait_state == "done" else "Cancelled"
+				if todo_doc.status != target:
+					todo_doc.status = target
+					todo_doc.save(ignore_permissions=True)
+			return
+		if not row.verantwortlich or not self._is_task_unlocked(doc, row):
 			if (
-				todo_doc and todo_doc.status == "Open"
+				todo_doc and todo_doc.status != "Cancelled"
 				and todo_doc.reference_type == doc.doctype and todo_doc.reference_name == doc.name
 			):
 				todo_doc.status = "Cancelled"
 				todo_doc.save(ignore_permissions=True)
-				row.todo = None
-			return
-		if not row.verantwortlich:
+			row.todo = None
 			return
 		if not todo_doc:
 			todo_doc = frappe.get_doc(
@@ -862,7 +873,7 @@ class ProcessEngine:
 		if todo_doc.allocated_to != row.verantwortlich:
 			todo_doc.allocated_to = row.verantwortlich
 			changed = True
-		if row.faellig_am and str(todo_doc.date or "") != str(row.faellig_am):
+		if str(todo_doc.date or "") != str(row.faellig_am or ""):
 			todo_doc.date = row.faellig_am
 			changed = True
 		target_status = "Closed" if row.status == TODO_STATUS_ERLEDIGT else "Open"
@@ -1004,6 +1015,9 @@ class ProcessEngine:
 		if not rows:
 			blockers.append(_("Keine Aufgaben konfiguriert. Bitte Prozessversion pruefen."))
 		for row in rows:
+			if row.pflicht and getattr(row, "wait_state", None) == "cancelled":
+				blockers.append(_("Verpflichtende Wiedervorlage abgebrochen: {0}").format(row.aufgabe))
+				continue
 			visible = self._task_condition(doc, row, "sichtbar_wenn")
 			if visible is None:
 				blockers.append(_("Ungültige Sichtbarkeitsbedingung: {0}").format(row.aufgabe))
@@ -1122,6 +1136,8 @@ class ProcessEngine:
 				parent_row = by_key.get(d_stripped)
 				if parent_row is None:
 					continue
+				if getattr(parent_row, "wait_state", None) == "cancelled" and parent_row.pflicht:
+					return False
 				visible = self._task_condition(doc, parent_row, "sichtbar_wenn")
 				if visible is None:
 					return False

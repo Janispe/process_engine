@@ -50,6 +50,7 @@ TASK_TYPE_DERIVE = "derive"
 TASK_TYPE_FILL_FIELDS = "fill_fields"
 
 SUPPORTED_TASK_TYPES = (
+	"wait_until",
 	TASK_TYPE_MANUAL_CHECK,
 	TASK_TYPE_FILE_UPLOAD,
 	TASK_TYPE_PYTHON_ACTION,
@@ -260,6 +261,27 @@ class BaseTaskHandler:
 		Die Version-Validierung legt daraus payload_input-I/O an (create-only), damit der Knoten
 		seinen Input-Port zeigt und die DAG-Reihenfolge stimmt. Default: keine."""
 		return []
+
+
+class WaitUntilTaskHandler(BaseTaskHandler):
+	task_type = "wait_until"
+
+	def is_fulfilled(self, context, doc, task_row):
+		return TaskCheckResult(fulfilled=task_row.wait_state == "done")
+
+	def runtime_actions(self, context, doc, task_row):
+		if task_row.wait_state not in ("waiting", "review"):
+			return []
+		return [
+			{"key": "reschedule", "label": _("Verschieben"), "dialog": "reschedule", "_dispatch": "wait"},
+			{"key": "cancel_wait", "label": _("Warten abbrechen"), "dialog": "cancel_wait", "_dispatch": "wait"},
+		]
+
+	def action_dialog_fields(self, context, doc, task_row, action_key):
+		if action_key == "cancel_wait":
+			return {"fields": [{"fieldname": "confirm", "fieldtype": "Check", "reqd": 1,
+				"label": _("Abbrechen und Aufgabe unerfüllt lassen")}]}
+		return {"fields": [{"fieldname": "due", "fieldtype": "Date", "reqd": 1, "label": _("Neuer Termin")}]}
 
 
 class ManualCheckTaskHandler(BaseTaskHandler):
@@ -995,6 +1017,7 @@ class TaskHandlerRegistry:
 	def __init__(self):
 		self._handlers = {
 			TASK_TYPE_MANUAL_CHECK: ManualCheckTaskHandler(),
+			"wait_until": WaitUntilTaskHandler(),
 			# Existing tasks also store these manual task types as handler keys.
 			TASK_TYPE_FILE_UPLOAD: ManualCheckTaskHandler(),
 			TASK_TYPE_EMAIL_DRAFT: ManualCheckTaskHandler(),

@@ -15,6 +15,11 @@
   "depends_on_json",
   "verantwortlich",
   "faellig_am",
+  "deadline_anchor",
+  "wait_state",
+  "wait_generation",
+  "wait_override",
+  "wait_pending",
   "status",
   "auto_state",
   "auto_actor",
@@ -35,6 +40,11 @@
   "todo"
  ],
  "fields": [
+  {"fieldname": "deadline_anchor", "fieldtype": "Date", "label": "Erste Freigabe", "read_only": 1, "no_copy": 1},
+  {"fieldname": "wait_state", "fieldtype": "Data", "label": "Wartestatus", "read_only": 1, "no_copy": 1},
+  {"fieldname": "wait_generation", "fieldtype": "Int", "label": "Terminversion", "read_only": 1, "no_copy": 1},
+  {"fieldname": "wait_override", "fieldtype": "Date", "label": "Verschoben auf", "read_only": 1, "no_copy": 1},
+  {"fieldname": "wait_pending", "fieldtype": "Check", "label": "Prüfung ausstehend", "read_only": 1, "no_copy": 1},
   {"fieldname": "auto_state", "fieldtype": "Data", "label": "Ausführung", "read_only": 1, "no_copy": 1},
   {"fieldname": "auto_actor", "fieldtype": "Data", "label": "Ausgeführt als", "read_only": 1, "no_copy": 1},
   {"fieldname": "auto_trigger", "fieldtype": "Data", "label": "Ausgelöst von", "read_only": 1, "no_copy": 1},
@@ -65,7 +75,7 @@
    "fieldtype": "Select",
    "hidden": 1,
    "label": "Task Type",
-   "options": "manual_check\nfile_upload\npython_action\nprint_document\npaperless_export\nemail_draft\ncreate_linked_doc\nderive\nfill_fields",
+   "options": "manual_check\nfile_upload\npython_action\nprint_document\npaperless_export\nemail_draft\ncreate_linked_doc\nderive\nfill_fields\nwait_until",
    "read_only": 1,
    "reqd": 1
   },

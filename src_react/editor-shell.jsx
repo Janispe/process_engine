@@ -240,6 +240,34 @@ function Inspector({
             </div>
           </div>
           <div className="insp-field">
+            <label>Frist ab</label>
+            <select value={step.deadline_source || ""} disabled={readOnly}
+                    onChange={(e) => onPatchStep({ deadline_source: e.target.value, deadline_reference: "" })}>
+              <option value="">Instanzerstellung</option>
+              <option value="payload">Payload-Datum</option>
+              <option value="predecessor">Erfüllung eines Vorgängers</option>
+            </select>
+            {step.deadline_source === "payload" && <>
+              <label>Datumsfeld</label>
+              <select value={step.deadline_reference || ""} disabled={readOnly}
+                      onChange={(e) => onPatchStep({ deadline_reference: e.target.value })}>
+                <option value="">Feld wählen</option>
+                {fieldSpecs.filter(f => f.fieldtype === "Date").map(f =>
+                  <option key={f.fieldname} value={f.fieldname}>{f.label || f.fieldname}</option>)}
+              </select>
+            </>}
+            {step.deadline_source === "predecessor" && <>
+              <label>Vorgängerschlüssel (bei mehreren erforderlich)</label>
+              <input value={step.deadline_reference || ""} disabled={readOnly}
+                     onChange={(e) => onPatchStep({ deadline_reference: e.target.value })} />
+            </>}
+            {step.task_type === "wait_until" && <>
+              <label>Abschlussbedingung (JSON, leer für Abschluss am Termin)</label>
+              <textarea className="mono" rows={3} value={step.wait_when || ""} disabled={readOnly}
+                        onChange={(e) => onPatchStep({ wait_when: e.target.value })} />
+            </>}
+          </div>
+          <div className="insp-field">
             <label>Dokument-Typ-Tag</label>
             <input type="text" value={step.dokument_typ_tag || ""} disabled={readOnly}
                    placeholder="(z.B. mietvertrag)"

@@ -1,0 +1,228 @@
+"""Synthetic local date and wait integration cases."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest import TestCase
+from unittest.mock import patch
+from uuid import uuid4
+
+import frappe
+from frappe.utils import add_days, getdate, today
+
+from . import automatic, deadlines
+from .engine import ProcessEngine
+from ..doctype.prozess_instanz.prozess_instanz import run_task_action
+from ..doctype.prozess_version.prozess_version import activate_version, duplicate_version
+
+
+class TestDeadlines(TestCase):
+	def setUp(self):
+		self.user = frappe.session.user
+		frappe.set_user("Administrator")
+		self.created = []
+		self.addCleanup(self.cleanup)
+		queue = patch.object(deadlines, "_enqueue")
+		self.queue = queue.start()
+		self.addCleanup(queue.stop)
+
+	def cleanup(self):
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		try:
+			for doctype, name in reversed(self.created):
+				if frappe.db.exists(doctype, name):
+					frappe.delete_doc(doctype, name, force=True)
+			frappe.db.commit()
+		finally:
+			frappe.set_user(self.user)
+
+	def insert(self, data):
+		doc = frappe.get_doc(data).insert()
+		self.created.append((doc.doctype, doc.name))
+		return doc
+
+	def fixture(self, payment=False, relative=False, reference=None, backend="local"):
+		key = "wait_" + uuid4().hex[:12]
+		typ = self.insert({"doctype": "Prozess Typ", "name1": key, "label": key,
+			"is_active": 1, "default_process_type": "Beide"})
+		wait = {"step_key": "check", "titel": "Payment" if payment else "Maintenance",
+			"task_type": "wait_until", "pflicht": 1, "deadline_source": "payload",
+			"deadline_reference": "scheduled", "default_faelligkeit_tage": 0}
+		if payment:
+			wait["wait_when"] = '{"all":[{"field":"payload.amount","op":">=","value":100}]}'
+		steps = [wait, {"step_key": "finish", "titel": "Finish", "task_type": "manual_check"}]
+		ports = [{"step_key": "finish", "kind": "step_input", "target": "check"}]
+		if relative:
+			wait.update(deadline_source="predecessor", deadline_reference=reference, default_faelligkeit_tage=2)
+			for parent in ("first", "second"):
+				steps.append({"step_key": parent, "titel": parent, "task_type": "manual_check"})
+				ports.append({"step_key": "check", "kind": "step_input", "target": parent})
+		self.version = self.insert({"doctype": "Prozess Version", "version_key": key,
+			"titel": key, "prozess_typ": typ.name, "runtime_doctype": automatic.INSTANCE,
+			"is_active": 0, "schritte": steps, "schritt_io": ports,
+			"payload_field_specs": [
+				{"fieldname": "scheduled", "fieldtype": "Date", "label": "Scheduled"},
+				{"fieldname": "amount", "fieldtype": "Int", "label": "Amount"},
+			]})
+		activate_version(self.version.name)
+		doc = self.insert({"doctype": automatic.INSTANCE, "prozess_typ": typ.name,
+			"prozess_version": self.version.name, "orchestrator_backend": backend,
+			"payload_json": json.dumps({"scheduled": today(), "amount": 20})})
+		self.name = doc.name
+		row = doc.aufgaben[0]
+		self.row_name = row.name
+		row.verantwortlich = "Administrator"
+		doc.save()
+		frappe.db.commit()
+		return automatic.start(doc.name)
+
+	def load(self):
+		return frappe.get_doc(automatic.INSTANCE, self.name)
+
+	def job(self, row):
+		return (self.name, row.name, row.wait_generation)
+
+	def action(self, key, **values):
+		run_task_action(self.name, self.row_name, key, json.dumps({"user_values": values}))
+
+	def test_partial_payment_then_early_completion(self):
+		doc = self.fixture(payment=True)
+		self.queue.assert_not_called()
+		frappe.db.commit()
+		job = self.job(doc.aufgaben[0])
+		self.queue.assert_called_once_with(*job)
+		deadlines.execute(*job)
+		row = self.load().aufgaben[0]
+		self.assertEqual(row.wait_state, "review")
+		self.assertFalse(row.erfuellt)
+		future = add_days(today(), 10)
+		self.action("reschedule", due=future)
+		deadlines.execute(*job)
+		doc = self.load()
+		row = doc.aufgaben[0]
+		self.assertEqual(row.wait_state, "waiting")
+		todo = frappe.get_doc("ToDo", row.todo)
+		self.assertEqual((todo.status, todo.allocated_to, str(todo.date)), ("Open", "Administrator", future))
+		deadlines.execute(*self.job(row))
+		doc = self.load()
+		doc.payload_json = json.dumps({"scheduled": today(), "amount": 100})
+		doc.save()
+		frappe.db.commit()
+		deadlines.execute(*self.job(doc.aufgaben[0]))
+		doc = self.load()
+		self.assertTrue(doc.aufgaben[0].erfuellt)
+		self.assertEqual(frappe.db.get_value("ToDo", todo.name, "status"), "Closed")
+		self.assertTrue(ProcessEngine.for_instance(doc)._is_task_unlocked(doc, doc.aufgaben[1]))
+
+	def test_cancel_required_then_stale_job_and_manual_close(self):
+		doc = self.fixture()
+		job = self.job(doc.aufgaben[0])
+		todo = doc.aufgaben[0].todo
+		self.action("cancel_wait", confirm=1)
+		frappe.db.commit()
+		self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Cancelled")
+		frappe.db.set_value("ToDo", todo, "status", "Closed")
+		doc = self.load()
+		row = doc.aufgaben[0]
+		row.status, row.wait_state, row.erfuellt, row.pflicht = "Erledigt", "done", 1, 0
+		doc.save()
+		deadlines.execute(*job)
+		doc = self.load()
+		engine = ProcessEngine.for_instance(doc)
+		self.assertFalse(doc.aufgaben[0].erfuellt)
+		self.assertEqual(doc.aufgaben[0].wait_state, "cancelled")
+		self.assertFalse(engine._is_task_unlocked(doc, doc.aufgaben[1]))
+		with self.assertRaises(frappe.ValidationError):
+			engine.validate_completion(doc)
+		self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Cancelled")
+		with self.assertRaises(frappe.ValidationError):
+			self.action("reschedule", due=today())
+
+	def test_dates_assignment_and_manual_todo(self):
+		doc = self.fixture()
+		todo = doc.aufgaben[0].todo
+		for status in ("Closed", "Cancelled"):
+			frappe.db.set_value("ToDo", todo, "status", status)
+			doc = self.load()
+			doc.payload_json = "{}"
+			doc.save()
+			self.assertFalse(doc.aufgaben[0].erfuellt)
+			self.assertEqual(frappe.db.get_value("ToDo", todo, ["status", "date"]), ("Open", None))
+		doc = self.load()
+		doc.aufgaben[0].verantwortlich = None
+		doc.save()
+		self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Cancelled")
+		doc.payload_json = '{"scheduled":"2031-02-29"}'
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+
+	def test_multiple_predecessors_need_reference(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "Vorgänger"):
+			self.fixture(relative=True)
+
+	def test_first_selected_release_stays_fixed(self):
+		doc = self.fixture(relative=True, reference="first")
+		self.assertFalse(doc.aufgaben[0].faellig_am)
+		doc.aufgaben[2].status = "Erledigt"
+		doc.save()
+		self.assertFalse(doc.aufgaben[0].todo)
+		self.assertEqual(str(doc.aufgaben[0].faellig_am), add_days(today(), 2))
+		with patch.object(deadlines, "getdate", side_effect=lambda d=None: getdate(d or add_days(today(), 1))):
+			doc.aufgaben[3].status = "Erledigt"
+			doc.save()
+			self.assertEqual(str(doc.aufgaben[0].faellig_am), add_days(today(), 2))
+			self.assertTrue(doc.aufgaben[0].todo)
+
+	def test_temporal_rejected(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "lokale Backend"):
+			self.fixture(backend="temporal")
+
+	def test_rollback_sweep_and_permission_recheck(self):
+		doc = self.fixture()
+		frappe.db.rollback()
+		self.queue.assert_not_called()
+		doc = automatic.start(self.name)
+		frappe.db.commit()
+		job = self.job(doc.aufgaben[0])
+		self.queue.reset_mock()
+		deadlines.sweep()
+		self.queue.assert_any_call(*job)
+		with patch.object(frappe.model.document.Document, "check_permission", side_effect=frappe.PermissionError):
+			with self.assertRaises(frappe.PermissionError):
+				deadlines.execute(*job)
+			with self.assertRaises(frappe.PermissionError):
+				deadlines.change(self.name, self.row_name, "cancel_wait", {"confirm": 1})
+		self.assertEqual(self.load().aufgaben[0].wait_state, "waiting")
+
+	def test_maintenance_rescheduled_and_concurrent_on_pinned_version(self):
+		doc = self.fixture()
+		old = self.job(doc.aufgaben[0])
+		self.action("reschedule", due=add_days(today(), 1))
+		deadlines.execute(*old)
+		self.assertFalse(self.load().aufgaben[0].erfuellt)
+		self.action("reschedule", due=add_days(today(), -1))
+		job = self.job(self.load().aufgaben[0])
+		new = duplicate_version(self.version.name)
+		self.created.append(("Prozess Version", new))
+		activate_version(new)
+		frappe.db.commit()
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+		barrier = Barrier(2, timeout=30)
+
+		def compete():
+			frappe.init(site=site, sites_path=sites_path)
+			try:
+				frappe.connect()
+				frappe.set_user("Administrator")
+				barrier.wait()
+				result = deadlines.execute(*job)
+				frappe.db.commit()
+				return result
+			finally:
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			results = [f.result(timeout=60) for f in [pool.submit(compete) for _ in range(2)]]
+		self.assertCountEqual(results, [True, None])
+		self.assertTrue(self.load().aufgaben[0].erfuellt)
