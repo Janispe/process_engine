@@ -143,10 +143,18 @@ class TestDefinitions(FrappeTestCase):
 
 	def test_preflight_invalid_last_file(self):
 		typ, version = self.docs[-1]
-		data = definition(version)
-		data["schritt_io"][0]["step_key"] = "missing"
-		self.write(typ.name1, data)
+		# Declared outputs are rebuilt by the controller. An invalid input,
+		# however, reaches the controller's unknown-step validation directly.
 		with patch.object(type(typ), "insert", side_effect=AssertionError("premature write")):
+			data = definition(version)
+			data["schritt_io"][0]["step_key"] = "missing"
+			self.write(typ.name1, data)
+			with self.assertRaisesRegex(ValueError, "Controller would change definition"):
+				import_definitions(APP)
+
+			data = definition(version)
+			data["schritt_io"][1]["step_key"] = "missing"
+			self.write(typ.name1, data)
 			with self.assertRaises(frappe.ValidationError):
 				import_definitions(APP)
 
