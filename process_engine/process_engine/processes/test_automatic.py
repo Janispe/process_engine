@@ -30,14 +30,30 @@ class Checksum(PythonActionTaskHandler):
 		return {"checksum": sha256(inputs["source_text"].encode()).hexdigest()}
 
 
+class ChecksumLength(PythonActionTaskHandler):
+	supports_background_execution = True
+
+	def declared_inputs(self, config):
+		return ["checksum"]
+
+	def declared_outputs(self, config):
+		return [{"fieldname": "checksum_length", "fieldtype": "Int"}]
+
+	def calculate(self, inputs, config):
+		return {"checksum_length": len(inputs["checksum"])}
+
+
 class Average(PythonActionTaskHandler):
 	supports_background_execution = True
+
+	def __init__(self, kind):
+		self.kind = kind
 
 	def declared_inputs(self, config):
 		return ["first_reading", "last_reading"]
 
 	def declared_outputs(self, config):
-		return [{"fieldname": "mean_value", "fieldtype": "Float"}]
+		return [{"fieldname": "mean_value", "fieldtype": self.kind}]
 
 	def calculate(self, inputs, config):
 		return {"mean_value": sum(inputs.values()) / len(inputs)}
@@ -72,23 +88,34 @@ class TestAutomatic(TestCase):
 		self.created.append((doc.doctype, doc.name))
 		return doc
 
-	def fixture(self, average=False, *, supplied=False):
+	def fixture(self, average=False, *, supplied=False, kind="Float", hook=None):
 		key = "calc_" + uuid4().hex[:12]
-		self.handler = Average() if average else Checksum()
+		self.handler = Average(kind) if average else Checksum()
 		ProcessPluginRegistry.register_custom_handler(key, self.handler)
+		handlers = [{"plugin_key": key}]
+		if hook:
+			restore = patch.dict(ProcessPluginRegistry._update_hooks)
+			restore.start()
+			self.addCleanup(restore.stop)
+			ProcessPluginRegistry.register_update_hook(key, hook)
+			ProcessPluginRegistry.register_custom_handler(key + "_length", ChecksumLength())
+			handlers.append({"plugin_key": key + "_length"})
 		typ = self.insert({
 			"doctype": "Prozess Typ", "name1": key, "label": key, "is_active": 1,
-			"default_process_type": "Beide", "custom_task_handlers": [{"plugin_key": key}],
+			"default_process_type": "Beide", "custom_task_handlers": handlers,
+			"update_hooks": [{"plugin_key": key}] if hook else [],
 		})
 		step = {
 			"step_key": "compute", "titel": "Compute", "task_type": "python_action",
 			"handler_key": key, "automatisch": 1, "pflicht": 1, "sichtbar_fuer_prozess_typ": "Beide",
 		}
 		specs = [
-			{"fieldname": field, "fieldtype": "Float" if average else "Data", "label": field}
+			{"fieldname": field, "fieldtype": kind if average else "Data", "label": field}
 			for field in self.handler.declared_inputs({})
 		]
 		steps, ports = [step], []
+		if hook:
+			steps.append({**step, "step_key": "length", "titel": "Length", "handler_key": key + "_length"})
 		if average:
 			step["freigabe_wenn"] = json.dumps({"all": [{"field": "payload.first_reading", "op": ">", "value": 0}]})
 			steps.insert(0, {"step_key": "accept", "titel": "Accept", "task_type": "manual_check"})
@@ -461,3 +488,77 @@ class TestAutomatic(TestCase):
 		doc, row = self.run_job()
 		self.assertEqual(row.auto_state, jobs.DONE)
 		self.assertFalse(ProcessEngine.for_instance(doc).validate_completion(doc).blockers)
+
+	def test_update_hook_cannot_publish_stale_input(self):
+		self.check_hook_rollback("source_text")
+
+	def test_update_hook_cannot_replace_result(self):
+		self.check_hook_rollback("checksum")
+
+	def check_hook_rollback(self, field):
+		changes = []
+
+		def rewrite_on_completion(doc):
+			row = next(r for r in doc.aufgaben if r.step_key == "compute")
+			if row.auto_state == jobs.DONE and not changes:
+				changes.append(field)
+				doc.payload_set(field, "changed by hook")
+
+		self.fixture(hook=rewrite_on_completion)
+		self.start()
+		self.queue.assert_called_once_with(self.name, self.row_name)
+		self.queue.reset_mock()
+		doc, row = self.run_job()
+		self.assertEqual(changes, [field])
+		self.assertEqual(row.auto_state, jobs.FAILED)
+		self.assertFalse(row.erfuellt)
+		self.assertEqual(doc.payload("source_text"), "example")
+		self.assertNotIn("checksum", json.loads(doc.payload_json))
+		successor = next(r for r in doc.aufgaben if r.step_key == "length")
+		self.assertEqual(successor.auto_state, "Gesperrt")
+		self.queue.assert_not_called()
+
+		jobs.retry(self.name, row.name, "verified")
+		frappe.db.commit()
+		self.queue.reset_mock()
+		doc, row = self.run_job()
+		self.assertEqual(row.auto_state, jobs.DONE)
+		self.assertEqual(doc.payload("checksum"), sha256(b"example").hexdigest())
+		self.queue.assert_called_once_with(self.name, successor.name)
+
+	def test_float_round_trip(self):
+		self.check_numeric_round_trip("Float")
+
+	def test_currency_round_trip(self):
+		self.check_numeric_round_trip("Currency")
+
+	def check_numeric_round_trip(self, kind):
+		self.fixture(average=True, kind=kind)
+		self.start()
+		doc, row = self.load()
+		next(r for r in doc.aufgaben if r.step_key == "accept").status = "Erledigt"
+		doc.payload_json = json.dumps({"first_reading": 1.0, "last_reading": 13.0})
+		doc.save()
+		frappe.db.commit()
+		doc, row = self.run_job()
+		self.assertEqual(row.auto_state, jobs.DONE)
+		self.assertIs(type(doc.payload("mean_value")), float)
+		# JSON.stringify emits integral numbers without a fractional part.
+		payload = {"first_reading": 1, "last_reading": 13, "mean_value": 7, "notes": "edited"}
+		doc.payload_json = json.dumps(payload)
+		doc.save()
+		frappe.db.commit()
+		self.assertEqual(json.loads(self.load()[0].payload_json), payload)
+		for key in ("first_reading", "mean_value"):
+			for value in (None, True, 7.5):
+				with self.subTest(key=key, value=value):
+					doc, row = self.load()
+					changed = payload.copy()
+					if value is None:
+						del changed[key]
+					else:
+						changed[key] = value
+					doc.payload_json = json.dumps(changed)
+					with self.assertRaisesRegex(frappe.ValidationError, key):
+						doc.save()
+					frappe.db.rollback()

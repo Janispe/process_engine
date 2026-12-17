@@ -2,6 +2,7 @@
 
 import json
 import math
+from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
 from uuid import uuid4
@@ -126,6 +127,21 @@ def _payload(doc):
 	return data
 
 
+def _check_fields(data, expected, specs):
+	"""Allow JSON number round trips only for fields accepting both numeric types."""
+	for key, kind in specs.items():
+		if key not in data and key not in expected:
+			continue  # An output that has not been produced yet.
+		if key in data and key in expected:
+			actual, prior = data[key], expected[key]
+			if kind in ("Float", "Currency"):
+				if type(actual) in TYPES[kind] and type(prior) in TYPES[kind] and actual == prior:
+					continue
+			elif type(actual) is type(prior) and actual == prior:
+				continue
+		frappe.throw(_("Geschütztes Prozessfeld: {0}").format(key))
+
+
 def prepare(engine, doc):
 	if getattr(doc, "doctype", None) != INSTANCE:
 		return
@@ -179,9 +195,8 @@ def prepare(engine, doc):
 			protected = _ports(version, step, "payload_output")
 			if before and before.auto_state == DONE:
 				protected.update(_ports(version, step, "payload_input"))
-			for key in protected:
-				if (key in data) != (key in prior) or json.dumps(data.get(key)) != json.dumps(prior.get(key)):
-					frappe.throw(_("Geschütztes Prozessfeld: {0}").format(key))
+			specs = {s.fieldname: s.fieldtype for s in version.payload_field_specs}
+			_check_fields(data, prior, {key: specs[key] for key in protected})
 			if row.status != (before.status if before else "Offen"):
 				frappe.throw(_("Automatische Aufgabe ist schreibgeschützt."))
 			for field in ("erfuellt", "erfuellt_am", "erfuellt_von", "result_json", "todo"):
@@ -313,6 +328,16 @@ def _check_types(values, specs):
 			frappe.throw(_("Ungültiger Wert für {0}.").format(key))
 
 
+@dataclass(frozen=True)
+class _Snapshot:
+	digest: str
+	handler: PythonActionTaskHandler
+	values: dict
+	config: dict
+	inputs: dict
+	outputs: dict
+
+
 def _snapshot(doc, row):
 	from .engine import ProcessEngine
 
@@ -343,7 +368,7 @@ def _snapshot(doc, row):
 		frappe.throw(_("Ausgabe bereits vorhanden."))
 	source = [version.name, str(version.modified), doc.prozess_typ, row.step_key, config, values, outputs]
 	digest = sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
-	return digest, handler, values, config, outputs
+	return _Snapshot(digest, handler, values, config, inputs, outputs)
 
 
 def _failure(row, permanent=False, category="calculation"):
@@ -375,7 +400,7 @@ def _claim(doc, row):
 	row.auto_attempts = (row.auto_attempts or 0) + 1
 	row.auto_state = RUNNING
 	row.auto_token = uuid4().hex
-	row.auto_digest = snapshot[0]
+	row.auto_digest = snapshot.digest
 	row.auto_expires = add_to_date(now_datetime(), seconds=900)
 	row.auto_due = None
 	_audit(row, RUNNING)
@@ -393,7 +418,7 @@ def _owned(name, row_name, token):
 
 def _recheck(doc, row):
 	snapshot = _snapshot(doc, row) if _active(doc) else None
-	if not snapshot or snapshot[0] != row.auto_digest:
+	if not snapshot or snapshot.digest != row.auto_digest:
 		_failure(row)
 		return None
 	return snapshot
@@ -442,20 +467,32 @@ def execute(name, row_name):
 		frappe.db.commit()
 		if not snapshot:
 			return
-		_, handler, inputs, config, _ = snapshot
-		result = _calculate(handler, inputs, config, actor)
+		result = _calculate(snapshot.handler, snapshot.values, snapshot.config, actor)
 		doc, row = _owned(name, row_name, token)
 		if not row:
 			return
 		current = _recheck(doc, row)
 		if current:
-			_check_types(result, current[-1])
+			_check_types(result, current.outputs)
+			expected = {**current.values, **result}
+			version_name = doc.prozess_version
 			doc.payload_json = json.dumps({**_payload(doc), **result}, ensure_ascii=False)
 			row.auto_state = row.status = DONE
 			row.auto_token = row.auto_error = row.auto_expires = None
 			row.erfuellt, row.erfuellt_von, row.erfuellt_am = 1, actor, now_datetime()
 			_audit(row, DONE)
 			_save(doc, row)
+			# Save hooks can rewrite the payload. Read our own uncommitted writes
+			# before releasing any successor callbacks registered by on_update.
+			saved = _locked(name)
+			completed = next((r for r in saved.aufgaben if r.name == row_name), None)
+			if (
+				not _active(saved) or saved.prozess_version != version_name or not completed
+				or completed.auto_state != DONE or completed.status != DONE or not completed.erfuellt
+				or completed.auto_digest != current.digest or completed.auto_actor != actor
+			):
+				raise frappe.ValidationError
+			_check_fields(_payload(saved), expected, {**current.inputs, **current.outputs})
 		frappe.db.commit()
 	except Exception as exc:
 		frappe.db.rollback()
