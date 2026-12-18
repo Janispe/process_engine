@@ -119,6 +119,11 @@ class TestDefinitions(FrappeTestCase):
 			self.assertEqual(draft.schritte[1].default_faelligkeit_tage, 19)
 
 	def test_round_trip_and_removal(self):
+		typ = self.docs[0][0]
+		typ.append("triggers", {"key": typ.name1, "source_doctype": "Note",
+			"button_label": "Inspect", "desk_action": "Auswählen",
+			"input_mapping_json": '{"draft":{"kind":"path","path":"name"}}'})
+		self.write(typ.name1, definition(typ))
 		original = self.files()
 		self.assertEqual(import_definitions(APP), 4)
 		before = self.snapshot()

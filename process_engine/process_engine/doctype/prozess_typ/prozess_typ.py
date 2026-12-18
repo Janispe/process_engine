@@ -18,15 +18,27 @@ def _event_rules(doc):
 	]
 
 
+def _desk_rules(doc):
+	if not doc:
+		return []
+	return [
+		(row.name, row.desk_action, rule_digest(row), row.button_label, row.button_group)
+		for row in doc.triggers or [] if row.get("desk_action")
+	]
+
+
 class ProzessTyp(Document):
 	def validate(self) -> None:
 		before = self.get_doc_before_save()
-		rules = _event_rules(self)
-		if rules != _event_rules(before) or (rules and before and self.is_active != before.is_active):
+		rules = _event_rules(self) + _desk_rules(self)
+		if rules != _event_rules(before) + _desk_rules(before) or (rules and before and self.is_active != before.is_active):
 			frappe.only_for("System Manager")
 		for row in self.triggers or []:
 			validate_row(row, "visibility_when")
 			validate_trigger(row)
+			if row.get("desk_action"):
+				from ...processes import desk
+				desk.validate_rule(row)
 		self._validate_trigger_uniqueness()
 		self._validate_plugin_keys_unique()
 

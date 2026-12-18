@@ -114,6 +114,13 @@ def get_triggers_for_source(source_doctype: str, source_name: str | None = None)
 	for target_doctype, trigger in _iter_triggers():
 		if trigger.source_doctype != source_doctype:
 			continue
+		if trigger.desk_action:
+			from . import desk
+			if source_doc:
+				button = desk.describe(trigger, source_doc)
+				if button:
+					result.append(button)
+			continue
 		if not frappe.has_permission(target_doctype, ptype="create"):
 			continue
 		if source_doc is None and trigger.visibility_condition and trigger.visibility_condition[1]:
@@ -172,7 +179,7 @@ def add_to_boot(bootinfo) -> None:
 
 @frappe.whitelist()
 def get_payload_field_specs(
-	prozess_version: str | None = None, prozess_typ: str | None = None
+	prozess_version: str | None = None, prozess_typ: str | None = None, inputs_only: int = 0
 ) -> list[dict]:
 	"""Liefert die payload_field_specs einer Prozess-Version fuer den JS-Renderer.
 
@@ -193,6 +200,8 @@ def get_payload_field_specs(
 	version = frappe.get_cached_doc("Prozess Version", version_name)
 	if not version.has_permission("read"):
 		return []
+	from .desk import input_fields
+	specs = input_fields(version).values() if inputs_only else version.payload_field_specs
 	return [
 		{
 			"fieldname": (s.fieldname or "").strip(),
@@ -202,7 +211,7 @@ def get_payload_field_specs(
 			"reqd": int(s.reqd or 0),
 			"description": (s.description or "").strip(),
 		}
-		for s in (version.payload_field_specs or [])
+		for s in (specs or [])
 		if (s.fieldname or "").strip()
 	]
 
@@ -235,6 +244,8 @@ def build_trigger_payload(trigger_id: str, source_name: str) -> dict:
 		frappe.throw(_("trigger_id und source_name sind Pflicht."))
 
 	target_doctype, trigger = _resolve_trigger(trigger_id)
+	if trigger.desk_action:
+		raise frappe.PermissionError
 	if not frappe.has_permission(target_doctype, ptype="create"):
 		frappe.throw(
 			_("Keine Berechtigung, einen neuen {0} anzulegen.").format(target_doctype),

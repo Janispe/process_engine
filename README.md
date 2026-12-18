@@ -211,3 +211,40 @@ and binds the only completed chain tip. An occurrence during an open step
 is consumed immediately. The worker rechecks the rule, source, permissions
 and chain under the initiating user. A delayed delivery cannot advance to
 another predecessor. Completed receipts retain only a digest for deduplication.
+
+### Buttons on saved Desk forms
+
+As System Manager, open **Prozess Typ → Trigger** on an active type with a
+valid active version. Add a unique key, source DocType, button label and group.
+Leave the event and template empty. Choose **Verhalten im Desk** and save.
+Reload Desk to register a new source DocType. Save changes to the source before
+using a button. Cancelled sources and cancelled instances are excluded.
+
+* **Neu starten** confirms each independent start. If a response is lost,
+  repeat the pending request in the same tab to recover the original result.
+* **Vorhandenen öffnen** opens the only readable open match, offers a choice
+  for multiple matches and reports when none is available. It never creates.
+* **Starten oder öffnen** also starts when there are no open matches and the
+  user can start. An unreadable or uncertain match prevents a replacement.
+  Saved drafts, In Bearbeitung and Abschlusspruefung count as open. Opening
+  a draft leaves it unchanged. Existing instances keep their own version.
+* **Auswählen** lists readable matches by instance number and status, including
+  completed history for viewing. Pick one explicitly or confirm a permitted
+  new start. No action reactivates an instance.
+* An empty setting keeps the original new-document form and mapping behavior.
+
+For example, configure a **Material request** using source **Note**, key
+`request`, group **Requests** and **Neu starten**. In the active version
+declare Data inputs `reference` and `subject`. Under **Input-Mapping bearbeiten**
+choose **Pfad vom Objekt** and map them to `name` (Dokumentname) and `title`.
+To show it only on a particular note, set **Sichtbar wenn** to
+`{"all":[{"field":"doc.title","op":"==","value":"Materials"}]}`.
+Save a Note titled Materials. Two separately confirmed starts create two requests.
+
+For **Equipment inspection**, use another type with key `inspect`, the same
+source and mappings, title condition Equipment and **Starten oder öffnen**.
+A second click opens the first inspection. No form script is needed.
+Only declared inputs are copied into the payload. Use readable stored fields,
+Link paths or fixed values. Generated outputs and completion requirements stay
+with their steps. Opening requires read access, starting also requires create
+and write access and passes the normal engine checks.
