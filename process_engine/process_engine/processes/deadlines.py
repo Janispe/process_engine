@@ -1,5 +1,6 @@
 """Local, transactional date-based waits on the instance's pinned definition."""
 
+import json
 from datetime import date, timedelta
 from functools import partial
 
@@ -133,7 +134,9 @@ def _inputs(step, payload):
 	if not step.wait_when:
 		return {}
 	_group, rules = conditions.parse(step.wait_when)
-	return {r["field"]: payload.get(r["field"][8:]) for r in rules}
+	# JSON distinguishes true from 1, and an absent key from an explicit null.
+	keys = {rule["field"][8:] for rule in rules}
+	return json.dumps({key: payload[key] for key in keys if key in payload}, sort_keys=True)
 
 
 def sync(engine, doc):
@@ -238,8 +241,31 @@ def change(name, row_name, action, values):
 	return {"ok": True, "status": doc.status}
 
 
+def _verify_completion(name, row_name, version, generation):
+	"""Recheck the uncommitted record after all save hooks, before successor callbacks."""
+	from .engine import ProcessEngine
+
+	doc = automatic._locked(name)
+	row = next((r for r in doc.aufgaben if r.name == row_name), None)
+	if (
+		not automatic._active(doc) or doc.prozess_version != version or not row
+		or row.wait_generation != generation or row.wait_state != "done"
+		or row.status != "Erledigt" or not row.erfuellt
+	):
+		raise frappe.ValidationError
+	engine = ProcessEngine.for_instance(doc)
+	step = engine.step_definition(doc, row)
+	payload = automatic._payload(doc)
+	due = _due_date(engine, doc, step, row, payload)
+	if not engine._is_task_unlocked(doc, row) or not (
+		conditions.matches(conditions.parse(step.wait_when), {}, payload)
+		if step.wait_when else due and due <= getdate()
+	):
+		frappe.throw(_("Freigabe, Termin oder Bedingung hat sich beim Speichern geändert."))
+
+
 def execute(name, row_name, generation):
-	"""One locked save. The queue worker owns commit/rollback."""
+	"""One locked save. The queue worker commits successful checks."""
 	locked = _locked(name, row_name)
 	if not locked:
 		return
@@ -257,7 +283,15 @@ def execute(name, row_name, generation):
 		elif _due(row):
 			row.wait_state = "review"
 			row.status = "In Arbeit"
+		completing = row.wait_state == "done"
+		version = doc.prozess_version
 		_save(doc, row)
+		if completing:
+			_verify_completion(name, row_name, version, generation)
 		return True
+	except Exception:
+		# Discard ToDo updates and after-commit jobs registered during the save.
+		frappe.db.rollback()
+		raise
 	finally:
 		frappe.set_user(worker)

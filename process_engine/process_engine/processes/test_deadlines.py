@@ -11,7 +11,7 @@ import frappe
 from frappe.utils import add_days, getdate, today
 
 from . import automatic, deadlines
-from .engine import ProcessEngine
+from .engine import ProcessEngine, ProcessPluginRegistry
 from ..doctype.prozess_instanz.prozess_instanz import run_task_action
 from ..doctype.prozess_version.prozess_version import activate_version, duplicate_version
 
@@ -42,16 +42,25 @@ class TestDeadlines(TestCase):
 		self.created.append((doc.doctype, doc.name))
 		return doc
 
-	def fixture(self, payment=False, relative=False, reference=None, backend="local"):
+	def fixture(self, payment=False, relative=False, reference=None, backend="local", hook=None, flag=False):
 		key = "wait_" + uuid4().hex[:12]
+		if hook:
+			restore = patch.dict(ProcessPluginRegistry._update_hooks, {key: hook})
+			restore.start()
+			self.addCleanup(restore.stop)
 		typ = self.insert({"doctype": "Prozess Typ", "name1": key, "label": key,
-			"is_active": 1, "default_process_type": "Beide"})
+			"is_active": 1, "default_process_type": "Beide",
+			"update_hooks": [{"plugin_key": key}] if hook else []})
 		wait = {"step_key": "check", "titel": "Payment" if payment else "Maintenance",
 			"task_type": "wait_until", "pflicht": 1, "deadline_source": "payload",
 			"deadline_reference": "scheduled", "default_faelligkeit_tage": 0}
 		if payment:
 			wait["wait_when"] = '{"all":[{"field":"payload.amount","op":">=","value":100}]}'
 		steps = [wait, {"step_key": "finish", "titel": "Finish", "task_type": "manual_check"}]
+		if flag:
+			wait["wait_when"] = '{"all":[{"field":"payload.ready","op":"==","value":true}]}'
+		if hook:
+			steps[1].update(task_type="wait_until", deadline_source="payload", deadline_reference="scheduled")
 		ports = [{"step_key": "finish", "kind": "step_input", "target": "check"}]
 		if relative:
 			wait.update(deadline_source="predecessor", deadline_reference=reference, default_faelligkeit_tage=2)
@@ -63,12 +72,13 @@ class TestDeadlines(TestCase):
 			"is_active": 0, "schritte": steps, "schritt_io": ports,
 			"payload_field_specs": [
 				{"fieldname": "scheduled", "fieldtype": "Date", "label": "Scheduled"},
+				{"fieldname": "ready", "fieldtype": "Check", "label": "Ready"},
 				{"fieldname": "amount", "fieldtype": "Int", "label": "Amount"},
 			]})
 		activate_version(self.version.name)
 		doc = self.insert({"doctype": automatic.INSTANCE, "prozess_typ": typ.name,
 			"prozess_version": self.version.name, "orchestrator_backend": backend,
-			"payload_json": json.dumps({"scheduled": today(), "amount": 20})})
+			"payload_json": json.dumps({"scheduled": today(), "amount": 20, "ready": 1})})
 		self.name = doc.name
 		row = doc.aufgaben[0]
 		self.row_name = row.name
@@ -114,6 +124,46 @@ class TestDeadlines(TestCase):
 		self.assertTrue(doc.aufgaben[0].erfuellt)
 		self.assertEqual(frappe.db.get_value("ToDo", todo.name, "status"), "Closed")
 		self.assertTrue(ProcessEngine.for_instance(doc)._is_task_unlocked(doc, doc.aufgaben[1]))
+
+	def test_hook_cannot_publish_stale_completion(self):
+		def rewrite(doc):
+			if doc.aufgaben[0].wait_state == "done":
+				doc.payload_set("amount", 20)
+
+		doc = self.fixture(payment=True, hook=rewrite)
+		doc.payload_set("amount", 100)
+		doc.save()
+		frappe.db.commit()
+		self.queue.reset_mock()
+		with self.assertRaisesRegex(frappe.ValidationError, "Bedingung"):
+			deadlines.execute(*self.job(doc.aufgaben[0]))
+		frappe.db.commit()
+		self.queue.assert_not_called()
+		doc = self.load()
+		self.assertFalse(doc.aufgaben[0].erfuellt)
+		self.assertEqual(frappe.db.get_value("ToDo", doc.aufgaben[0].todo, "status"), "Open")
+		self.assertEqual(doc.aufgaben[1].wait_state, "blocked")
+
+	def test_check_input_type_change_from_review(self):
+		doc = self.fixture(flag=True)
+		frappe.db.commit()
+		deadlines.execute(*self.job(doc.aufgaben[0]))
+		doc = self.load()
+		self.assertEqual(doc.aufgaben[0].wait_state, "review")
+		doc.payload_set("ready", True)
+		doc.save()
+		frappe.db.commit()
+		deadlines.execute(*self.job(doc.aufgaben[0]))
+		self.assertTrue(self.load().aufgaben[0].erfuellt)
+
+	def test_wait_handler_requires_wait_type(self):
+		self.fixture()
+		key = duplicate_version(self.version.name)
+		self.created.append(("Prozess Version", key))
+		draft = frappe.get_doc("Prozess Version", key)
+		draft.schritte[1].handler_key = "wait_until"
+		with self.assertRaisesRegex(frappe.ValidationError, "Aufgabentyp wait_until"):
+			draft.save()
 
 	def test_cancel_required_then_stale_job_and_manual_close(self):
 		doc = self.fixture()

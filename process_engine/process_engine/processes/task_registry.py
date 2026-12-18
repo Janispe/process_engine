@@ -266,6 +266,10 @@ class BaseTaskHandler:
 class WaitUntilTaskHandler(BaseTaskHandler):
 	task_type = "wait_until"
 
+	def validate_config(self, step_or_task):
+		if step_or_task.task_type != self.task_type:
+			frappe.throw(_("Der Handler wait_until erfordert den Aufgabentyp wait_until."))
+
 	def is_fulfilled(self, context, doc, task_row):
 		return TaskCheckResult(fulfilled=task_row.wait_state == "done")
 

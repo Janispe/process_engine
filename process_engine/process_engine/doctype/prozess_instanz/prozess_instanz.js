@@ -112,6 +112,24 @@ async function _pe_set_active_version(frm) {
 	}
 }
 
+async function _pe_wait_dialog(frm, row, action) {
+	if (frm.is_dirty()) return frappe.msgprint(__("Bitte zuerst speichern."));
+	const args = { docname: frm.doc.name, row_name: row.name, action_key: action.key };
+	const { message } = await frappe.call({
+		method: "process_engine.process_engine.doctype.prozess_instanz.prozess_instanz.get_task_action_dialog",
+		args,
+	});
+	frappe.prompt(message.fields, async (values) => {
+		if (frm.is_dirty()) return frappe.msgprint(__("Bitte zuerst speichern."));
+		await frappe.call({
+			method: PE_RUN_ACTION,
+			args: { ...args, payload_json: JSON.stringify({ user_values: values }) },
+			freeze: true,
+		});
+		if (!frm.is_dirty()) await frm.reload_doc();
+	}, action.label, action.label);
+}
+
 async function _pe_render_instance_view(frm) {
 	const field = frm.get_field("progress_html");
 	if (!field) return;
@@ -186,21 +204,7 @@ async function _pe_render_instance_view(frm) {
 
 		helpers: {
 			frm,
-			async openWaitDialog(stepKey, action) {
-				const row = rowByStep[stepKey];
-				const args = { docname: frm.doc.name, row_name: row.name, action_key: action.key };
-				const { message } = await frappe.call({
-					method: "process_engine.process_engine.doctype.prozess_instanz.prozess_instanz.get_task_action_dialog",
-					args,
-				});
-				frappe.prompt(message.fields, async (values) => {
-					await frappe.call({
-						method: PE_RUN_ACTION,
-						args: { ...args, payload_json: JSON.stringify({ user_values: values }) },
-					});
-					await frm.reload_doc();
-				}, action.label, action.label);
-			},
+			openWaitDialog: (stepKey, action) => _pe_wait_dialog(frm, rowByStep[stepKey], action),
 			getMeta(doctype) {
 				return frappe.get_meta(doctype) || { fields: [] };
 			},
