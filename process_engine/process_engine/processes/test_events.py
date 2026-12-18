@@ -121,7 +121,25 @@ class TestEvents(TestCase):
 		self.assertIsNone(events.execute(self.start))
 		follow = automatic._locked(events.execute(self.update))
 		self.assertEqual(follow.previous_instance, doc.name)
+		follow.previous_instance = None
+		follow.event_identity = None
+		follow.save()
+		follow.reload()
+		self.assertEqual(follow.previous_instance, doc.name)
+		self.assertTrue(follow.event_identity)
 		self.assertEqual(before, automatic._locked(doc.name).as_dict())
+		self.assertIsNone(events.execute(self.update))
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 2)
+
+	def test_no_guess_between_completed_inspections(self):
+		self.fixture()
+		for _ in range(2):
+			doc = frappe.get_doc({"doctype": automatic.INSTANCE, "prozess_typ": self.key,
+				"quelle_doctype": "Note", "quelle_name": self.source.name, "orchestrator_backend": "local"}).insert()
+			doc = automatic.start(doc.name)
+			doc.status = "Abgeschlossen"
+			doc.save()
+		frappe.db.commit()
 		self.assertIsNone(events.execute(self.update))
 		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 2)
 
@@ -133,11 +151,16 @@ class TestEvents(TestCase):
 			deadlines.execute(*call.args)
 			frappe.db.commit()
 		self.wait_queue.reset_mock()
+		before = next(r for r in automatic._locked(name).aufgaben if r.step_key == "audit")
+		self.assertIn(before.wait_state, deadlines.OPEN)
 		self.assertEqual(events.execute(self.update), name)
 		frappe.db.commit()
 		self.wait_queue.assert_not_called()
-		states = {r.step_key: r.wait_state for r in automatic._locked(name).aufgaben}
-		self.assertEqual(states, {"reply": "done", "audit": "waiting"})
+		rows = {r.step_key: r for r in automatic._locked(name).aufgaben}
+		self.assertEqual(rows["reply"].wait_state, "done")
+		self.assertEqual(rows["audit"].wait_state, before.wait_state)
+		self.assertEqual(rows["audit"].wait_generation, before.wait_generation)
+		self.assertFalse(rows["audit"].erfuellt)
 		self.assertIsNone(events.execute(self.update))
 
 	def test_ambiguous_and_cancelled(self):
