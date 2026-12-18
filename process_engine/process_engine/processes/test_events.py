@@ -25,6 +25,8 @@ class TestEvents(TestCase):
 		for module in (deadlines, events):
 			mock = patch.object(module, "_enqueue")
 			self.queue = mock.start()
+			if module is deadlines:
+				self.wait_queue = self.queue
 			self.addCleanup(mock.stop)
 
 	def cleanup(self):
@@ -69,7 +71,8 @@ class TestEvents(TestCase):
 			steps = [
 				{"step_key": "reply", "titel": "Reply", "task_type": "wait_until", "pflicht": 1,
 					"wait_when": '{"all":[{"field":"payload.received","op":"==","value":1}]}'},
-				{"step_key": "audit", "titel": "Audit", "task_type": "wait_until", "pflicht": 1},
+				{"step_key": "audit", "titel": "Audit", "task_type": "wait_until", "pflicht": 1,
+					"wait_when": '{"all":[{"field":"payload.received","op":"==","value":1}]}'},
 			]
 		version = self.insert({"doctype": "Prozess Version", "version_key": self.key, "titel": self.key,
 			"prozess_typ": self.key, "runtime_doctype": automatic.INSTANCE, "is_active": 0,
@@ -125,7 +128,14 @@ class TestEvents(TestCase):
 	def test_survey_reply_targets_only_one_wait(self):
 		self.fixture(survey=True)
 		name = events.execute(self.start)
+		frappe.db.commit()
+		for call in list(self.wait_queue.call_args_list):
+			deadlines.execute(*call.args)
+			frappe.db.commit()
+		self.wait_queue.reset_mock()
 		self.assertEqual(events.execute(self.update), name)
+		frappe.db.commit()
+		self.wait_queue.assert_not_called()
 		states = {r.step_key: r.wait_state for r in automatic._locked(name).aufgaben}
 		self.assertEqual(states, {"reply": "done", "audit": "waiting"})
 		self.assertIsNone(events.execute(self.update))

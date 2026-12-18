@@ -8,8 +8,7 @@ import frappe
 from frappe import _
 from frappe.utils import getdate
 
-from . import automatic, conditions
-from . import events
+from . import automatic, conditions, events
 from .task_registry import step_handler_key
 
 WAIT = "wait_until"
@@ -140,6 +139,14 @@ def _inputs(step, payload):
 	return json.dumps({key: payload[key] for key in keys if key in payload}, sort_keys=True)
 
 
+def _other_open_wait(doc, row):
+	# A signal addresses one step. Newly released successors still follow normal scheduling.
+	return (
+		doc.flags.event_wake is _INTERNAL and doc.flags.wait_row != row.name
+		and row.name in doc.flags.open_before_wake
+	)
+
+
 def sync(engine, doc):
 	if doc.doctype != automatic.INSTANCE or not doc.prozess_version:
 		return
@@ -162,7 +169,10 @@ def sync(engine, doc):
 				row.wait_generation += 1
 			row.wait_state, row.wait_pending = "blocked", 0
 			continue
-		input_changed = step.wait_when and _inputs(step, payload) != _inputs(step, automatic._payload(old))
+		input_changed = (
+			step.wait_when and not _other_open_wait(doc, row)
+			and _inputs(step, payload) != _inputs(step, automatic._payload(old))
+		)
 		if changed or row.wait_state not in OPEN or input_changed:
 			row.wait_generation = (row.wait_generation or 0) + 1
 			row.wait_state = "waiting"
@@ -187,7 +197,7 @@ def _enqueue(name, row_name, generation):
 def enqueue_ready(doc):
 	if doc.doctype == automatic.INSTANCE and automatic._active(doc):
 		for row in doc.aufgaben:
-			if row.task_type == WAIT and _due(row):
+			if row.task_type == WAIT and _due(row) and not _other_open_wait(doc, row):
 				frappe.db.after_commit.add(partial(_enqueue, doc.name, row.name, row.wait_generation))
 
 
@@ -263,7 +273,12 @@ def wake(name, step_key, values):
 	row.wait_state = "done"
 	row.status = "Erledigt"
 	version, generation = doc.prozess_version, row.wait_generation
-	_save(doc, row)
+	doc.flags.event_wake = _INTERNAL
+	doc.flags.open_before_wake = {r.name for r in doc.aufgaben if r.wait_state in OPEN}
+	try:
+		_save(doc, row)
+	finally:
+		doc.flags.event_wake = None
 	_verify_completion(name, row.name, version, generation, event=True)
 	return name
 

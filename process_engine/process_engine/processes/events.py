@@ -99,6 +99,15 @@ def _one(filters):
 
 @process_work
 def execute(event_args):
+	try:
+		return _dispatch(event_args)
+	except frappe.QueryDeadlockError:
+		# MariaDB can reject the locking read after another worker committed
+		# the start (1020). _dispatch rolled back. Recheck all permissions too.
+		return _dispatch(event_args)
+
+
+def _dispatch(event_args):
 	from . import ProcessTrigger, automatic, deadlines, ensure_process_runtimes_registered
 	from .triggers import _build_payload
 
