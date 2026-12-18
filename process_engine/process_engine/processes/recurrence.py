@@ -2,6 +2,7 @@
 
 import json
 from hashlib import sha256
+from uuid import uuid4
 
 import frappe
 from frappe import _
@@ -58,22 +59,28 @@ def reserve(source, method, row, args):
 	if not isinstance(cause, str) or not cause.strip():
 		return
 	receipt = "repeat-" + digest(source.doctype, source.name, row.parent, cause)
-	# Source writes serialize capture. A replay must never replace a pending binding.
-	if frappe.db.get_value(OUTBOX, receipt, "name", for_update=True):
-		return
 	payload = _eligible_payload(row, source)
-	if payload is None:
+	previous = tip(source, row) if payload is not None else None
+	# Insert first: locking a missing primary key creates conflicting gap locks.
+	# Hash-autoname db_insert would retry a duplicate with a different name.
+	marker = uuid4().hex
+	now = frappe.utils.now_datetime()
+	frappe.db.bulk_insert(
+		OUTBOX,
+		["name", "creation", "modified", "owner", "modified_by", "event_args", "consumed", "failed"],
+		[(receipt, now, now, "Administrator", "Administrator", marker, 1, 0)],
+		ignore_duplicates=True,
+	)
+	if frappe.db.get_value(OUTBOX, receipt, "event_args", for_update=True) != marker:
 		return
-	previous = tip(source, row)
-	if previous:
-		args.extend([previous, digest(payload)])
-	entry = frappe.get_doc({
-		"doctype": OUTBOX, "name": receipt, "owner": "Administrator", "modified_by": "Administrator",
-		"event_args": json.dumps(args) if previous else "[]", "consumed": int(not previous), "failed": 0,
-	})
-	entry.db_insert()
-	if previous:
-		return entry
+	if not previous:
+		consume(receipt)
+		return
+	args.extend([previous, digest(payload)])
+	frappe.db.set_value(OUTBOX, receipt, {
+		"event_args": json.dumps(args), "consumed": 0,
+	}, update_modified=False)
+	return receipt
 
 
 def consume(delivery, failed=False):

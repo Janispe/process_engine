@@ -114,9 +114,9 @@ def capture(doc, method):
 		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
 			args = [doc.doctype, doc.name, method, row.parent, row.name, rule_digest(row), actor]
 			if row.event_cause_key:
-				entry = _reserve(doc, method, row, args)
-				if entry:
-					frappe.db.after_commit.add(partial(_enqueue, entry.name))
+				delivery = _reserve(doc, method, row, args)
+				if delivery:
+					frappe.db.after_commit.add(partial(_enqueue, delivery))
 				continue
 			entry = frappe.get_doc({"doctype": OUTBOX, "event_args": json.dumps(args), "failed": 0})
 			# Internal record in the source transaction, without emitting further document events.
@@ -154,10 +154,13 @@ def _one(filters):
 def execute(delivery):
 	"""Consume the locked envelope and its effect in the same worker transaction."""
 	for attempt in range(2):
+		locked = False
 		try:
 			raw = frappe.db.get_value(OUTBOX, {"name": delivery, "failed": 0, "consumed": 0}, "event_args", for_update=True)
 			if not raw:
 				return
+			frappe.db.savepoint("event_dispatch")
+			locked = True
 			result = _dispatch(json.loads(raw))
 			if delivery.startswith("repeat-"):
 				recurrence.consume(delivery)
@@ -170,7 +173,13 @@ def execute(delivery):
 			if attempt:
 				raise
 		except Exception:
-			frappe.db.rollback()
+			if not locked:
+				raise
+			# Keep the envelope lock until the failure is durable. A savepoint
+			# does not discard callbacks scheduled by a partially executed start.
+			frappe.db.rollback(save_point="event_dispatch")
+			frappe.db.before_commit.reset()
+			frappe.db.after_commit.reset()
 			# Do not replay denied or invalid work if permissions later change.
 			if delivery.startswith("repeat-"):
 				recurrence.consume(delivery, failed=True)

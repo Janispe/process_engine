@@ -554,7 +554,51 @@ class TestEvents(TestCase):
 		self.close_instance(automatic.start(other.name).name)
 		self.signal("ambiguous", False)
 
-	def race(self, first, second):
+	def test_hidden_occurrence_during_open_follow_up_is_consumed(self):
+		self.repeat()
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].visibility_when = '{"all":[{"field":"doc.content","op":"==","value":"Sample"}]}'
+		typ.save()
+		first = events.execute(self.signal("initial"))
+		frappe.db.commit()
+		self.source.content = "Hidden"
+		self.signal("hidden", False)
+		self.close_instance(first)
+		self.source.content = "Sample"
+		self.signal("hidden", False)
+		self.assertTrue(events.execute(self.signal("fresh")))
+
+	def test_independent_sources_reserve_concurrently(self):
+		self.repeat()
+		second = self.insert({"doctype": "Note", "title": self.key + "_second", "content": "Sample"})
+		frappe.db.commit()
+		self.close_instance(events.execute(self.queue.call_args.args[0]))
+		self.queue.reset_mock()
+		self.cause = "shared"
+		def save(name):
+			return frappe.get_doc("Note", name).save().name
+
+		self.race(self.source.name, second.name, operation=save, successes=2)
+		self.assertEqual(self.queue.call_count, 2)
+		self.receipts.update(call.args[0] for call in self.queue.call_args_list)
+		self.assertEqual(len(self.receipts), 2)
+
+	def test_duplicate_delivery_cannot_retry_failed_dispatch(self):
+		self.repeat()
+		pending = self.signal("failure")
+
+		def deliver(name):
+			try:
+				return events.execute(name)
+			except frappe.PermissionError:
+				return "denied"
+
+		with patch.object(events, "_dispatch", side_effect=frappe.PermissionError) as dispatch:
+			self.race(pending, pending, operation=deliver)
+			dispatch.assert_called_once()
+		self.assertEqual(frappe.db.get_value(events.OUTBOX, pending, ["failed", "consumed"]), (1, 1))
+
+	def race(self, first, second, operation=events.execute, successes=1):
 		site, sites_path = frappe.local.site, frappe.local.sites_path
 		barrier = Barrier(2, timeout=30)
 
@@ -564,7 +608,7 @@ class TestEvents(TestCase):
 				frappe.connect()
 				connection = frappe.db.sql("select connection_id()")[0][0]
 				barrier.wait()
-				result = events.execute(delivery)
+				result = operation(delivery)
 				frappe.db.commit()
 				return connection, result
 			finally:
@@ -573,5 +617,5 @@ class TestEvents(TestCase):
 		with ThreadPoolExecutor(max_workers=2) as pool:
 			a, b = [f.result(timeout=60) for f in [pool.submit(compete, job) for job in (first, second)]]
 		self.assertNotEqual(a[0], b[0])
-		self.assertEqual(sum(bool(x) for x in (a[1], b[1])), 1)
+		self.assertEqual(sum(bool(x) for x in (a[1], b[1])), successes)
 		return a, b
