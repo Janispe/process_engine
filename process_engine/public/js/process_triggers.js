@@ -28,6 +28,107 @@
 		return message || [];
 	}
 
+	const busy = new WeakSet();
+
+	function current(frm, request, name, trigger) {
+		const [view, doctype, docname] = frappe.get_route();
+		return view === "Form" && doctype === frm.doctype && docname === name
+			&& pending.get(frm) === request && frm.doc.name === name && !frm.is_new()
+			&& !frm.is_dirty() && frm.doc.docstatus !== 2 && frm.doc.modified === trigger.modified;
+	}
+
+	function confirmAction(question) {
+		return new Promise((resolve) => {
+			const dialog = frappe.confirm(question,
+				() => resolve(true), () => resolve(false));
+			dialog.$wrapper.one("hidden.bs.modal", () => resolve(false));
+		});
+	}
+
+	function choose(result) {
+		return new Promise((resolve) => {
+			const dialog = new frappe.ui.Dialog({
+				title: __("Vorgang auswählen"),
+				fields: [{ fieldtype: "HTML", fieldname: "choices" }],
+			});
+			function option(label, value) {
+				$('<button type="button" class="btn btn-default btn-block"></button>')
+					.text(label).on("click", () => {
+						resolve(value);
+						dialog.hide();
+					}).appendTo(dialog.fields_dict.choices.$wrapper);
+			}
+			for (const item of result.choices) option(item.name + " · " + item.status, item.selection);
+			if (result.allow_new) option(__("Neu starten"), "new");
+			dialog.$wrapper.one("hidden.bs.modal", () => resolve(null));
+			dialog.show();
+		});
+	}
+
+	async function runAction(frm, request, name, trigger) {
+		if (busy.has(frm)) return;
+		busy.add(frm);
+		try {
+			const valid = () => current(frm, request, name, trigger);
+			const start = trigger.desk_action === "Neu starten";
+			if (!valid()) return frappe.msgprint(__("Bitte speichern und das Formular neu laden."));
+			const key = JSON.stringify(["desk-start", frappe.session.user, trigger.trigger_id, frm.doctype, name]);
+			const pendingStart = JSON.parse(window.sessionStorage.getItem(key) || "null");
+			const picker = trigger.desk_action === "Auswählen";
+			const changed = pendingStart && pendingStart.revision !== trigger.revision;
+			if (changed && trigger.desk_action !== "Vorhandenen öffnen") {
+				const discard = await confirmAction(__(
+					"Regel oder Quelle geändert. Der letzte Start könnte erfolgreich gewesen sein. " +
+					"Haben Sie die vorhandenen Vorgänge geprüft und möchten die gespeicherte Anfrage verwerfen? " +
+					"Dies startet keinen Vorgang."
+				));
+				if (!valid()) return;
+				if (discard) {
+					window.sessionStorage.removeItem(key);
+					frappe.show_alert(__("Anfrage verworfen. Für eine neue Aktion erneut klicken."));
+					return;
+				}
+				if (!picker) return;
+			}
+			let create = start || trigger.desk_action === "Starten oder öffnen";
+			if (pendingStart && !changed) {
+				create = await confirmAction(__("Ergebnis des letzten Starts unbekannt. Dieselbe Startanfrage wiederholen?"));
+				if (!create && !picker) return;
+			} else if (start && !await confirmAction(__("Einen neuen Vorgang starten?"))) return;
+			let selection;
+			while (valid()) {
+				const args = { trigger_id: trigger.trigger_id, source_name: name, revision: trigger.revision };
+				if (create) {
+					args.intent = pendingStart?.intent || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+						(byte) => byte.toString(16).padStart(2, "0")).join("");
+					window.sessionStorage.setItem(key, JSON.stringify({
+						intent: args.intent, revision: trigger.revision,
+					}));
+				}
+				if (selection) args.selection = selection;
+				const { message } = await frappe.call({
+					method: "process_engine.process_engine.processes.desk.execute", args,
+				});
+				if (args.intent && (message?.open || message?.choices || message?.unavailable)) {
+					window.sessionStorage.removeItem(key);
+				}
+				if (!valid()) return;
+				if (message.open) return frappe.set_route("Form", "Prozess Instanz", message.open);
+				if (pendingStart) message.allow_new = false;
+				if (!message.choices?.length && !message.allow_new) {
+					return frappe.msgprint(__("Kein passender Vorgang zum Öffnen verfügbar."));
+				}
+				const choice = await choose(message);
+				if (!choice || !valid()) return;
+				create = choice === "new";
+				if (create && !await confirmAction(__("Einen neuen Vorgang starten?"))) return;
+				selection = create ? null : choice;
+			}
+		} finally {
+			busy.delete(frm);
+		}
+	}
+
 	async function attach_to_form(frm) {
 		if (!frm) return;
 		const request = {};
@@ -43,10 +144,12 @@
 		}
 		if (pending.get(frm) !== request || frm.doc.name !== name) return;
 		for (const t of triggers) {
+			if (t.desk_action && !current(frm, request, name, t)) continue;
 			frm.add_custom_button(
 				__(t.button_label),
 				async () => {
 					try {
+						if (t.desk_action) return await runAction(frm, request, name, t);
 						const { message: payload } = await frappe.call({
 							method: "process_engine.process_engine.processes.triggers.build_trigger_payload",
 							args: { trigger_id: t.trigger_id, source_name: frm.doc.name },

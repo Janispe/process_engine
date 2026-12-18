@@ -562,3 +562,29 @@ class TestAutomatic(TestCase):
 					with self.assertRaisesRegex(frappe.ValidationError, key):
 						doc.save()
 					frappe.db.rollback()
+
+	def test_integer_desk_inputs_reach_automatic_step(self):
+		from . import desk, triggers
+
+		draft = self.fixture(average=True, kind="Int")
+		typ = frappe.get_doc("Prozess Typ", draft.prozess_typ)
+		typ.append("triggers", {
+			"source_doctype": "Note", "desk_action": desk.NEW, "button_label": "Compute", "key": typ.name,
+			"input_mapping_json": json.dumps({
+				"first_reading": {"kind": "fixed", "value": "5"},
+				"last_reading": {"kind": "fixed", "value": "9"},
+			}),
+			"visibility_when": '{"all":[{"field":"payload.first_reading","op":">","value":0}]}',
+		})
+		typ.save()
+		note = self.insert({"doctype": "Note", "title": typ.name, "content": "Sample"})
+		button = next(b for b in triggers.get_triggers_for_source("Note", note.name)
+			if b["trigger_id"] == "Note::" + typ.name)
+		result = desk.execute(button["trigger_id"], note.name, button["revision"], intent=uuid4().hex)
+		self.name = result["open"]
+		self.created.append((jobs.INSTANCE, self.name))
+		doc = frappe.get_doc(jobs.INSTANCE, self.name)
+		next(r for r in doc.aufgaben if r.step_key == "accept").status = "Erledigt"
+		doc.save()
+		row = next(r for r in doc.aufgaben if r.step_key == "compute")
+		self.assertEqual(jobs._snapshot(doc, row).values, {"first_reading": 5, "last_reading": 9})

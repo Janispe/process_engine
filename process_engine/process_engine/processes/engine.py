@@ -85,6 +85,9 @@ class ProcessTrigger:
 	# "fixed" -> value; "manual"/"none" -> Feld bleibt leer (User fuellt es im neuen Formular).
 	input_mapping: dict | None = None
 	visibility_condition: tuple | None = None
+	desk_action: str = ""
+	desk_type: str = ""
+	desk_row: str = ""
 
 
 @dataclass(frozen=True)
@@ -285,6 +288,9 @@ def get_runtime_config_for_typ(prozess_typ_name: str) -> ProcessRuntimeConfig | 
 			continue
 		triggers.append(ProcessTrigger(
 			key=(t.key or "").strip(),
+			desk_action=t.get("desk_action") or "",
+			desk_type=typ.name,
+			desk_row=t.name,
 			source_doctype=(t.source_doctype or "").strip(),
 			button_label=(t.button_label or "").strip(),
 			button_group=(t.button_group or "Workflow").strip() or "Workflow",
@@ -393,7 +399,9 @@ class ProcessEngine:
 	@events.process_work
 	def validate(self, doc: Document) -> None:
 		if doc.doctype == automatic.INSTANCE:
+			from . import desk
 			events.protect_links(doc)
+			desk.protect_identity(doc)
 		self._ensure_orchestrator_backend_default(doc)
 		self._validate_orchestrator_backend_lock(doc)
 		self._ensure_process_type_default(doc)

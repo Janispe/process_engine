@@ -35,7 +35,7 @@ function _open_trigger_mapping_dialog(frm, row) {
 	Promise.all([
 		frappe.call({
 			method: "process_engine.process_engine.processes.triggers.get_payload_field_specs",
-			args: { prozess_typ: frm.doc.name },
+			args: { prozess_typ: frm.doc.name, inputs_only: row.desk_action ? 1 : 0 },
 		}),
 		frappe.call({
 			method: "process_engine.process_engine.processes.path_resolver.get_path_options",
@@ -43,7 +43,10 @@ function _open_trigger_mapping_dialog(frm, row) {
 		}),
 	]).then(([pfRes, poRes]) => {
 		const payloadFields = pfRes.message || [];
-		const pathOpts = (poRes.message && poRes.message.fields) || [];
+		const pathOpts = [
+			{ fieldname: "name", label: __("Dokumentname"), fieldtype: "Data" },
+			...(poRes.message?.fields || []),
+		];
 		if (!payloadFields.length) {
 			frappe.msgprint(
 				__("Keine Payload-Felder gefunden. Lege zuerst eine aktive Prozess-Version mit Payload-Feldern an.")
@@ -61,7 +64,7 @@ function _open_trigger_mapping_dialog(frm, row) {
 			['<option value="">— Feld wählen —</option>']
 				.concat(
 					pathOpts.map((f) => {
-						const tags =
+						const tags = (f.fieldname === "name" ? __("Dokumentname") + " · " : "") +
 							f.fieldtype + (f.is_link ? ` → ${f.options}` : "") + (f.is_virtual ? " · virtuell" : "");
 						const sel = selected === f.fieldname ? " selected" : "";
 						return `<option value="${frappe.utils.escape_html(f.fieldname)}"${sel}>${frappe.utils.escape_html(
@@ -165,6 +168,10 @@ function _open_trigger_mapping_dialog(frm, row) {
 			},
 		});
 		d.show();
+
+		d.fields_dict.tbl.$wrapper.on("change", ".tm-path-sel", function () {
+			$(this).closest("tr").find(".tm-path-txt").val(this.value);
+		});
 
 		// Quelle-Wechsel → Wert-Zelle neu rendern.
 		d.fields_dict.tbl.$wrapper.on("change", ".tm-kind", function () {
