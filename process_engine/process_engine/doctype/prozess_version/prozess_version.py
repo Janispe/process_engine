@@ -32,6 +32,11 @@ class ProzessVersion(Document):
 		# Doctype), denn dem User soll die zentrale Aussage "diese Version ist locked"
 		# sofort sichtbar werden, statt einer technischen Sekundaer-Fehlermeldung.
 		self._enforce_active_immutability()
+		if self.is_active and self.has_value_changed("is_active") and frappe.db.exists(
+			"Prozess Trigger Definition",
+			{"parenttype": "Prozess Typ", "parent": self.prozess_typ, "source_event": ["is", "set"]},
+		):
+			frappe.only_for("System Manager")
 		self._normalize_rows()
 		self._sync_declared_outputs()
 		self._validate_active_uniqueness()

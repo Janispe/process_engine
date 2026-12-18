@@ -8,8 +8,24 @@ from process_engine.process_engine.processes.events import validate_trigger
 from process_engine.process_engine.processes.conditions import validate_row
 
 
+def _event_rules(doc):
+	"""Compare stored configuration, excluding Frappe bookkeeping and Desk rows."""
+	if not doc:
+		return []
+	return [
+		(row.name, row.key, row.source_doctype, row.source_event, row.event_action,
+			row.wait_step, row.previous_type, row.payload_template, row.input_mapping_json,
+			row.visibility_when, row.button_label, row.button_group)
+		for row in doc.triggers or [] if row.source_event
+	]
+
+
 class ProzessTyp(Document):
 	def validate(self) -> None:
+		before = self.get_doc_before_save()
+		rules = _event_rules(self)
+		if rules != _event_rules(before) or (rules and before and self.is_active != before.is_active):
+			frappe.only_for("System Manager")
 		self._validate_trigger_uniqueness()
 		self._validate_plugin_keys_unique()
 

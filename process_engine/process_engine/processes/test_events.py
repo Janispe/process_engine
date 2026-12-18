@@ -217,3 +217,67 @@ class TestEvents(TestCase):
 		self.source.save()
 		frappe.db.commit()
 		self.queue.assert_called_once()
+
+	def test_only_managers_can_configure_automatic_transfers(self):
+		self.fixture()
+		editor_role = next(p.role for p in frappe.get_meta("Prozess Typ").permissions
+			if p.create and p.write and p.role != "System Manager")
+
+		def user(label, role):
+			return self.insert({"doctype": "User", "email": label + self.key + "@example.com",
+				"first_name": label, "send_welcome_email": 0, "roles": [{"role": role}]}).name
+
+		editor = user("Editor", editor_role)
+		manager = user("Manager", "System Manager")
+		source = self.insert({"doctype": "Role Profile", "role_profile": self.key,
+			"roles": [{"role": editor_role}]})
+		frappe.set_user(manager)
+		self.assertTrue(source.has_permission("read"))
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.is_active = 0
+		typ.triggers[0].source_doctype = source.doctype
+		typ.triggers[0].source_event = "on_update"
+		typ.save()
+		frappe.db.commit()
+
+		frappe.set_user(editor)
+		self.assertNotIn("System Manager", frappe.get_roles())
+		self.assertTrue(frappe.has_permission(automatic.INSTANCE, "read"))
+		self.assertFalse(source.has_permission("read"))
+		button = {"source_doctype": source.doctype, "key": self.key + "_extra", "button_label": "Extra"}
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc({"doctype": "Prozess Typ", "name1": self.key + "_new", "label": "New",
+				"triggers": [dict(button, source_event="on_update", event_action="start")]}).insert()
+		for change in (
+			{"input_mapping_json": '{"received":{"kind":"path","path":"name"}}'},
+			{"payload_template": '{"received":"{{ src.name }}"}'},
+			{"source_event": "after_insert"}, {"visibility_when": '{"any":[]}'},
+			{"source_event": "", "event_action": ""},
+		):
+			typ = frappe.get_doc("Prozess Typ", self.key)
+			typ.triggers[0].update(change)
+			with self.assertRaises(frappe.PermissionError):
+				typ.save()
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.is_active = 1
+		with self.assertRaises(frappe.PermissionError):
+			typ.save()
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[1].button_label = "Revised"
+		typ.append("triggers", button)
+		typ.save()
+		typ.reload()
+		self.assertEqual(typ.triggers[1].button_label, "Revised")
+
+		frappe.set_user(manager)
+		typ.is_active = 1
+		typ.triggers[0].input_mapping_json = '{"received":{"kind":"fixed","value":7}}'
+		typ.save()
+		self.queue.reset_mock()
+		source.reload()
+		source.save()
+		frappe.db.commit()
+		self.queue.assert_called_once()
+		instance = automatic._locked(events.execute(self.queue.call_args.args))
+		self.assertEqual(instance.started_by, manager)
+		self.assertEqual(automatic._payload(instance), {"received": 7})

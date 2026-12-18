@@ -148,7 +148,10 @@ Otherwise select `after_insert`, `on_update`, `on_submit`, `on_cancel` or
 Use a stable key unique within the source DocType. The label remains required.
 The worker reads the current committed document under the initiating user,
 applies the template and input mapping, then evaluates `visibility_when`.
-The event requires source read access and the usual local instance permissions.
+Only System Managers may add, change or remove automatic rules, toggle
+their process type or activate a version of that type. Desk buttons remain
+editable with normal type permissions. Review the destination audience before
+copying source data into a process. The event requires source read access and the usual local instance permissions.
 
 * `start` starts once per trigger key, source DocType and document name.
   Closing the instance does not release the key.
