@@ -7,6 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
+import frappe.share
 
 from . import automatic, deadlines, events
 from .engine import get_runtime_config_for_typ
@@ -72,7 +73,9 @@ class TestEvents(TestCase):
 			]
 		version = self.insert({"doctype": "Prozess Version", "version_key": self.key, "titel": self.key,
 			"prozess_typ": self.key, "runtime_doctype": automatic.INSTANCE, "is_active": 0,
-			"schritte": steps, "payload_field_specs": [
+			"schritte": steps, "schritt_io": [
+				{"step_key": steps[0]["step_key"], "kind": "payload_input", "target": "received"}],
+			"payload_field_specs": [
 				{"fieldname": "received", "fieldtype": "Int", "label": "Received"}]})
 		activate_version(version.name)
 		self.source = self.insert({"doctype": "Note", "title": self.key, "content": "Sample"})
@@ -145,9 +148,25 @@ class TestEvents(TestCase):
 		self.source.save()
 		frappe.db.rollback()
 		self.queue.assert_not_called()
-		with patch.object(type(self.source), "check_permission", side_effect=frappe.PermissionError):
+		user = self.insert({"doctype": "User", "email": self.key + "@example.com",
+			"first_name": "Reviewer", "send_welcome_email": 0, "user_type": "Website User"})
+		frappe.share.add("Note", self.source.name, user.name)
+		frappe.set_user(user.name)
+		self.assertTrue(self.source.has_permission("read"))
+		events.capture(self.source, "after_insert")
+		frappe.db.commit()
+		self.queue.assert_called_once()
+		args = self.queue.call_args.args
+		self.assertEqual(args[-1], user.name)
+		frappe.set_user("Administrator")
+		frappe.share.remove("Note", self.source.name, user.name)
+		frappe.db.commit()
+		self.assertFalse(self.source.has_permission("read", user=user.name))
+		with patch.object(events, "_one") as lookup:
 			with self.assertRaises(frappe.PermissionError):
-				events.execute(self.start)
+				events.execute(args)
+			lookup.assert_not_called()
+		self.assertEqual(frappe.session.user, "Administrator")
 		self.assertFalse(frappe.db.exists(automatic.INSTANCE, {"prozess_typ": self.key}))
 
 	def test_job_writes_do_not_reenter(self):
