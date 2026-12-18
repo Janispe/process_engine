@@ -755,6 +755,22 @@ export function CreateLinkedDocWidget({ step, version, payload, onComplete, help
 
 // ---------- Register built-ins ---------------------------------------------
 
+function WaitUntilWidget({ step, statusRec, helpers }) {
+  if (statusRec.waitState === "cancelled") return <p>Abgebrochen · Aufgabe bleibt unerfüllt</p>;
+  return (
+    <div>
+      <p>{statusRec.waitState === "review" ? "Termin erreicht · Ergebnis prüfen" : "Wartet auf Freigabe, Termin oder Ergebnis"}</p>
+      {(statusRec.waitActions || []).map(action => (
+        <button key={action.key} className="btn" disabled={action.disabled} title={action.reason}
+                onClick={() => helpers.openWaitDialog(step.step_key, action)}>
+          {action.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+registerTaskActionWidget("wait_until", WaitUntilWidget);
 registerTaskActionWidget("manual_check",      ManualCheckWidget);
 registerTaskActionWidget("file_upload",       FileUploadWidget);
 registerTaskActionWidget("print_document",    PrintDocumentWidget);

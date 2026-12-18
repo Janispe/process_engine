@@ -157,6 +157,29 @@ class TestDeadlines(TestCase):
 		with self.assertRaises(frappe.ValidationError):
 			doc.save()
 
+	def test_date_type_and_plain_task_deadline(self):
+		self.fixture()
+		key = duplicate_version(self.version.name)
+		self.created.append(("Prozess Version", key))
+		draft = frappe.get_doc("Prozess Version", key)
+		step = draft.schritte[0]
+		step.task_type = "manual_check"
+		step.deadline_reference = "amount"
+		with self.assertRaisesRegex(frappe.ValidationError, "Datumsfeld"):
+			draft.save()
+		draft.reload()
+		step = draft.schritte[0]
+		step.task_type = "manual_check"
+		step.default_faelligkeit_tage = 3
+		draft.save()
+		activate_version(key)
+		doc = self.insert({"doctype": automatic.INSTANCE, "prozess_typ": draft.prozess_typ,
+			"prozess_version": key, "payload_json": '{"scheduled":"2032-02-28"}'})
+		self.assertEqual(str(doc.aufgaben[0].faellig_am), "2032-03-02")
+		doc.payload_json = '{"scheduled":"2032-03-01"}'
+		doc.save()
+		self.assertEqual(str(doc.aufgaben[0].faellig_am), "2032-03-04")
+
 	def test_multiple_predecessors_need_reference(self):
 		with self.assertRaisesRegex(frappe.ValidationError, "Vorgänger"):
 			self.fixture(relative=True)

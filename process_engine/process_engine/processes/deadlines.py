@@ -108,11 +108,9 @@ def _date(value):
 	frappe.throw(_("Datum im Format JJJJ-MM-TT erwartet."))
 
 
-def _due_date(doc, step, row, payload):
-	if row.wait_override:
-		return getdate(row.wait_override)
+def _due_date(engine, doc, step, row, payload):
 	if not step.deadline_source:
-		return getdate(row.faellig_am) if row.faellig_am else None
+		return getdate(row.wait_override or row.faellig_am) if row.wait_override or row.faellig_am else None
 	if step.deadline_source == "payload":
 		raw = payload.get(step.deadline_reference)
 		anchor = _date(raw) if raw not in (None, "") else None
@@ -120,9 +118,14 @@ def _due_date(doc, step, row, payload):
 		version = frappe.get_cached_doc("Prozess Version", doc.prozess_version)
 		key = _predecessor(version, step)
 		parent = next((r for r in doc.aufgaben if r.step_key == key), None)
-		if not row.deadline_anchor and parent and parent.erfuellt and doc.status == "In Bearbeitung":
+		if (
+			not row.deadline_anchor and parent and parent.erfuellt
+			and doc.status == "In Bearbeitung" and engine._is_task_unlocked(doc, parent)
+		):
 			row.deadline_anchor = getdate()
 		anchor = getdate(row.deadline_anchor) if row.deadline_anchor else None
+	if row.wait_override:
+		return getdate(row.wait_override)
 	return anchor + timedelta(days=step.default_faelligkeit_tage or 0) if anchor else None
 
 
@@ -144,7 +147,7 @@ def sync(engine, doc):
 		if row.wait_state in ("done", "cancelled"):
 			continue
 		payload = automatic._payload(doc)
-		due = _due_date(doc, step, row, payload)
+		due = _due_date(engine, doc, step, row, payload)
 		changed = str(row.faellig_am or "") != str(due or "")
 		row.faellig_am = due
 		if row.task_type != WAIT:
@@ -155,9 +158,11 @@ def sync(engine, doc):
 				row.wait_generation += 1
 			row.wait_state, row.wait_pending = "blocked", 0
 			continue
-		if changed or row.wait_state not in OPEN or _inputs(step, payload) != _inputs(step, automatic._payload(old)):
+		input_changed = step.wait_when and _inputs(step, payload) != _inputs(step, automatic._payload(old))
+		if changed or row.wait_state not in OPEN or input_changed:
 			row.wait_generation = (row.wait_generation or 0) + 1
 			row.wait_state = "waiting"
+			row.status = "Offen"
 			row.wait_pending = int(bool(step.wait_when))
 
 
@@ -216,7 +221,7 @@ def change(name, row_name, action, values):
 	locked = _locked(name, row_name)
 	if not locked:
 		frappe.throw(_("Wiedervorlage ist nicht offen."))
-	doc, row, _step = locked
+	doc, row, step = locked
 	automatic._authorize(doc, frappe.session.user)
 	if action == "cancel_wait" and values.get("confirm"):
 		row.wait_state = "cancelled"
@@ -224,10 +229,11 @@ def change(name, row_name, action, values):
 	elif action == "reschedule":
 		row.wait_override = row.faellig_am = _date(values.get("due"))
 		row.wait_state = "waiting"
+		row.status = "Offen"
 	else:
 		frappe.throw(_("Ungültige Aktion."))
 	row.wait_generation += 1
-	row.wait_pending = int(bool(_step.wait_when) and action == "reschedule")
+	row.wait_pending = int(bool(step.wait_when) and action == "reschedule")
 	_save(doc, row)
 	return {"ok": True, "status": doc.status}
 

@@ -116,3 +116,26 @@ The worker and handler interface adapt the claim and recovery pattern from
 [process_engine PR #2](https://github.com/Janispe/process_engine/pull/2),
 commit `473def8373f52cd7b488630071e8b218c7830819`. This interface covers
 calculations only. No external action handler is invoked or changed.
+
+## Local dates and repeatable waits
+
+For a step in a Prozess Instanz, keep `deadline_source` empty to count
+`default_faelligkeit_tage` from creation. With `payload`, set
+`deadline_reference` to a declared Date field (ISO YYYY-MM-DD). A missing
+date leaves the deadline empty. With `predecessor`, use the step key of
+a direct predecessor. It is optional for a single predecessor. The first
+released completion of that predecessor fixes the start day. Other gates
+still apply. Offsets count calendar days in the site timezone.
+
+Use `wait_until` on the local backend to complete once on the due day.
+An optional `wait_when` condition changes the behavior. For example,
+`{"all":[{"field":"payload.amount","op":">=","value":100}]}` completes
+as soon as the declared input reaches the threshold. Until then the due
+date opens a review on the same task. Reschedule to override the date
+without adding a graph edge. Cancellation ends scheduling and cancels the
+ToDo. A cancelled required task continues to block successors and completion.
+
+Checks run after commit under the starter's current write permission.
+The five-minute scheduler recovers missed checks. A ToDo status change
+cannot complete a wait. Use the instance actions with write permission to
+reschedule or cancel it.

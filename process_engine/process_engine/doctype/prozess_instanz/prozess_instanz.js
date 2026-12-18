@@ -148,6 +148,8 @@ async function _pe_render_instance_view(frm) {
 		statusMap[sk] = {
 			status: _pe_status_token(row, unlocked[row.name]),
 			locked: !unlocked[row.name],
+			waitState: row.wait_state,
+			waitActions: row.task_type === "wait_until" ? actionsByRow[row.name] : [],
 			faelligkeit_am: row.faellig_am || null,
 			erledigt_am: row.erfuellt_am || null,
 			kommentar: "",
@@ -184,6 +186,21 @@ async function _pe_render_instance_view(frm) {
 
 		helpers: {
 			frm,
+			async openWaitDialog(stepKey, action) {
+				const row = rowByStep[stepKey];
+				const args = { docname: frm.doc.name, row_name: row.name, action_key: action.key };
+				const { message } = await frappe.call({
+					method: "process_engine.process_engine.doctype.prozess_instanz.prozess_instanz.get_task_action_dialog",
+					args,
+				});
+				frappe.prompt(message.fields, async (values) => {
+					await frappe.call({
+						method: PE_RUN_ACTION,
+						args: { ...args, payload_json: JSON.stringify({ user_values: values }) },
+					});
+					await frm.reload_doc();
+				}, action.label, action.label);
+			},
 			getMeta(doctype) {
 				return frappe.get_meta(doctype) || { fields: [] };
 			},

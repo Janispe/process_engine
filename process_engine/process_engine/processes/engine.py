@@ -838,7 +838,9 @@ class ProcessEngine:
 		todo_name = (row.todo or "").strip()
 		todo_doc = frappe.get_doc("ToDo", todo_name) if todo_name and frappe.db.exists("ToDo", todo_name) else None
 		is_wait = row.task_type == deadlines.WAIT
-		if todo_doc and (todo_doc.reference_type != doc.doctype or todo_doc.reference_name != doc.name):
+		step = self.step_definition(doc, row)
+		managed = is_wait or bool(step and step.get("deadline_source"))
+		if managed and todo_doc and (todo_doc.reference_type != doc.doctype or todo_doc.reference_name != doc.name):
 			frappe.throw(_("ToDo gehört nicht zu dieser Instanz."))
 		if is_wait and row.wait_state in ("cancelled", "blocked", "done"):
 			if todo_doc:
@@ -847,14 +849,18 @@ class ProcessEngine:
 					todo_doc.status = target
 					todo_doc.save(ignore_permissions=True)
 			return
-		if not row.verantwortlich or not self._is_task_unlocked(doc, row):
+		if (managed and not row.verantwortlich) or not self._is_task_unlocked(doc, row):
 			if (
-				todo_doc and todo_doc.status != "Cancelled"
+				todo_doc and (todo_doc.status == "Open" or managed and todo_doc.status != "Cancelled")
 				and todo_doc.reference_type == doc.doctype and todo_doc.reference_name == doc.name
 			):
 				todo_doc.status = "Cancelled"
 				todo_doc.save(ignore_permissions=True)
-			row.todo = None
+				row.todo = None
+			if managed:
+				row.todo = None
+			return
+		if not row.verantwortlich:
 			return
 		if not todo_doc:
 			todo_doc = frappe.get_doc(
@@ -873,7 +879,7 @@ class ProcessEngine:
 		if todo_doc.allocated_to != row.verantwortlich:
 			todo_doc.allocated_to = row.verantwortlich
 			changed = True
-		if str(todo_doc.date or "") != str(row.faellig_am or ""):
+		if (managed or row.faellig_am) and str(todo_doc.date or "") != str(row.faellig_am or ""):
 			todo_doc.date = row.faellig_am
 			changed = True
 		target_status = "Closed" if row.status == TODO_STATUS_ERLEDIGT else "Open"
@@ -1015,7 +1021,7 @@ class ProcessEngine:
 		if not rows:
 			blockers.append(_("Keine Aufgaben konfiguriert. Bitte Prozessversion pruefen."))
 		for row in rows:
-			if row.pflicht and getattr(row, "wait_state", None) == "cancelled":
+			if row.task_type == deadlines.WAIT and row.pflicht and row.wait_state == "cancelled":
 				blockers.append(_("Verpflichtende Wiedervorlage abgebrochen: {0}").format(row.aufgabe))
 				continue
 			visible = self._task_condition(doc, row, "sichtbar_wenn")
@@ -1136,7 +1142,7 @@ class ProcessEngine:
 				parent_row = by_key.get(d_stripped)
 				if parent_row is None:
 					continue
-				if getattr(parent_row, "wait_state", None) == "cancelled" and parent_row.pflicht:
+				if parent_row.task_type == deadlines.WAIT and parent_row.wait_state == "cancelled" and parent_row.pflicht:
 					return False
 				visible = self._task_condition(doc, parent_row, "sichtbar_wenn")
 				if visible is None:
