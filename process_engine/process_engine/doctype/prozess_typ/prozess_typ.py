@@ -24,14 +24,21 @@ class ProzessTyp(Document):
 		rules = _event_rules(self)
 		if rules != _event_rules(before) or (rules and before and self.is_active != before.is_active):
 			frappe.only_for("System Manager")
+		for row in self.triggers or []:
+			validate_row(row, "visibility_when")
+			validate_trigger(row)
 		self._validate_trigger_uniqueness()
 		self._validate_plugin_keys_unique()
 
-	def _validate_trigger_uniqueness(self) -> None:
-		seen = reserved_pairs(self.name) if self.is_active and self.triggers else set()
+	def before_save(self) -> None:
+		# Import preflight validates unnamed copies, then checks the whole pending batch.
+		if self.is_active and self.triggers:
+			self._validate_trigger_uniqueness(reserved_pairs(self.name))
+
+	def _validate_trigger_uniqueness(self, seen=None) -> None:
+		if seen is None:
+			seen = set()
 		for t in self.get("triggers") or []:
-			validate_row(t, "visibility_when")
-			validate_trigger(t)
 			key = (t.source_doctype or "").strip()
 			tkey = (t.key or "").strip()
 			if not key or not tkey:
