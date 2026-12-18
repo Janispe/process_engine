@@ -158,3 +158,53 @@ class TestManualTodo(FrappeTestCase):
 		for action in ("set_done", "reopen"):
 			run_task_action(doc.name, doc.aufgaben[0].name, action)
 			self.assertEqual(snapshot(), before)
+
+	def test_reopen_blocked_successor_then_unlock_again(self):
+		doc = self.fixture()
+		first, second = doc.aufgaben
+		run_task_action(doc.name, first.name, "set_done")
+		run_task_action(doc.name, second.name, "set_done")
+		doc.reload()
+		assignment = doc.aufgaben[1].todo
+		self.assertEqual(frappe.get_doc("ToDo", assignment).status, "Closed")
+		run_task_action(doc.name, first.name, "reopen")
+		run_task_action(doc.name, second.name, "reopen")
+		doc.reload()
+		self.assertFalse(doc.aufgaben[1].erfuellt)
+		self.assertFalse(doc.aufgaben[1].todo)
+		self.assertEqual(frappe.get_doc("ToDo", assignment).status, "Cancelled")
+		run_task_action(doc.name, first.name, "set_done")
+		doc.reload()
+		self.assertFalse(doc.aufgaben[1].erfuellt)
+		self.assertEqual(frappe.get_doc("ToDo", doc.aufgaben[1].todo).status, "Open")
+		self.assertEqual(frappe.db.count("ToDo", {"reference_name": doc.name, "status": "Open"}), 1)
+
+	def test_cleared_assignee(self):
+		doc = self.fixture(parallel=True)
+		first = doc.aufgaben[0]
+		assignment = first.todo
+		first.verantwortlich = None
+		doc.save()
+		for action in ("set_done", "reopen"):
+			run_task_action(doc.name, first.name, action)
+			doc.reload()
+			self.assertEqual(doc.aufgaben[0].erfuellt, int(action == "set_done"))
+			self.assertFalse(doc.aufgaben[0].todo)
+			self.assertEqual(frappe.get_doc("ToDo", assignment).status, "Cancelled")
+
+	def test_external_reopen_blocks_unassigned_successor(self):
+		doc = self.fixture()
+		first, second = doc.aufgaben
+		second.verantwortlich = None
+		doc.save()
+		run_task_action(doc.name, first.name, "set_done")
+		frappe.db.set_value("ToDo", first.todo, "status", "Open")
+		with self.assertRaises(frappe.ValidationError):
+			run_task_action(doc.name, second.name, "set_done")
+		doc.reload()
+		self.assertFalse(doc.aufgaben[1].erfuellt)
+		self.assertEqual(frappe.get_doc("ToDo", first.todo).status, "Open")
+		doc.save()
+		run_task_action(doc.name, first.name, "set_done")
+		doc.reload()
+		self.assertFalse(doc.aufgaben[1].erfuellt)

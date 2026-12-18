@@ -729,12 +729,19 @@ class ProcessEngine:
 				_manual_action_row.reset(token)
 			doc.reload()
 			saved = self.get_task_row(doc, name)
-			if saved.status != target or bool(saved.erfuellt) != done or (todo and saved.todo != todo):
+			# External ToDo updates imported during save may have blocked this step.
+			unlocked = self._is_task_unlocked(doc, saved)
+			if done and not unlocked:
+				frappe.throw(_("Aufgabe ist nicht mehr freigegeben."))
+			if saved.status != target or bool(saved.erfuellt) != done:
 				frappe.throw(_("Aufgabenstatus konnte nicht gespeichert werden."))
-			if saved.todo:
-				linked = self._linked_todo(doc, saved)
-				if linked.status != ("Closed" if done else "Open"):
+			if unlocked and saved.verantwortlich:
+				if not saved.todo or (todo and saved.todo != todo):
+					frappe.throw(_("ToDo-Zuordnung konnte nicht gespeichert werden."))
+				if self._linked_todo(doc, saved.todo).status != ("Closed" if done else "Open"):
 					frappe.throw(_("ToDo-Status konnte nicht gespeichert werden."))
+			elif saved.todo or (todo and self._linked_todo(doc, todo).status != "Cancelled"):
+				frappe.throw(_("ToDo konnte nicht storniert werden."))
 		except Exception:
 			frappe.db.rollback(save_point=point)
 			raise
@@ -873,8 +880,8 @@ class ProcessEngine:
 					frappe.throw(_("Die Schrittzuordnung einer gespeicherten Aufgabe darf nicht geändert werden."))
 
 	@staticmethod
-	def _linked_todo(doc, row):
-		todo = frappe.get_doc("ToDo", row.todo, for_update=True)
+	def _linked_todo(doc, name):
+		todo = frappe.get_doc("ToDo", name, for_update=True)
 		if todo.reference_type != doc.doctype or todo.reference_name != doc.name:
 			frappe.throw(_("ToDo gehört nicht zu dieser Instanz."))
 		return todo
@@ -892,7 +899,7 @@ class ProcessEngine:
 			seen.add(row.todo)
 			if row.task_type == deadlines.WAIT or automatic.enabled(self, doc, row):
 				continue
-			todo = self._linked_todo(doc, row)
+			todo = self._linked_todo(doc, row.todo)
 			if row is _manual_action_row.get() or not self._is_task_unlocked(doc, row):
 				continue
 			if todo.status == "Closed":
@@ -904,7 +911,7 @@ class ProcessEngine:
 		if not doc.name or automatic.enabled(self, doc, row):
 			return
 		todo_name = (row.todo or "").strip()
-		todo_doc = self._linked_todo(doc, row) if todo_name else None
+		todo_doc = self._linked_todo(doc, row.todo) if todo_name else None
 		is_wait = row.task_type == deadlines.WAIT
 		step = self.step_definition(doc, row)
 		managed = is_wait or bool(step and step.get("deadline_source"))
@@ -915,15 +922,14 @@ class ProcessEngine:
 					todo_doc.status = target
 					todo_doc.save(ignore_permissions=True)
 			return
-		if (managed and not row.verantwortlich) or not self._is_task_unlocked(doc, row):
-			if (
-				todo_doc and (todo_doc.status == "Open" or managed and todo_doc.status != "Cancelled")
-				and todo_doc.reference_type == doc.doctype and todo_doc.reference_name == doc.name
-			):
-				todo_doc.status = "Cancelled"
-				todo_doc.save(ignore_permissions=True)
-				row.todo = None
-			if managed:
+		manual = row.task_type == TASK_TYPE_MANUAL_CHECK
+		if ((managed or manual) and not row.verantwortlich) or not self._is_task_unlocked(doc, row):
+			# A blocked successor may still be reopened, but must not be assigned yet.
+			detach = managed or (manual and (not row.verantwortlich or row is _manual_action_row.get()))
+			if todo_doc and (todo_doc.status == "Open" or detach):
+				if todo_doc.status != "Cancelled":
+					todo_doc.status = "Cancelled"
+					todo_doc.save(ignore_permissions=True)
 				row.todo = None
 			return
 		if not row.verantwortlich:
