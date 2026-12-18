@@ -13,6 +13,7 @@ from . import conditions
 _PROCESS = ContextVar("process_work", default=False)
 _INSERT = object()
 INSTANCE = "Prozess Instanz"
+OUTBOX = "Prozess Ereignis"
 TRIGGER = "Prozess Trigger Definition"
 JOB = "process_engine.process_engine.processes.events.execute"
 
@@ -74,13 +75,23 @@ def capture(doc, method):
 		return
 	for row in rows:
 		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
-			frappe.db.after_commit.add(partial(
-				_enqueue, doc.doctype, doc.name, method, row.parent, row.name, str(row.modified), actor
-			))
+			args = [doc.doctype, doc.name, method, row.parent, row.name, str(row.modified), actor]
+			entry = frappe.get_doc({"doctype": OUTBOX, "event_args": json.dumps(args), "failed": 0})
+			# Internal record in the source transaction, without emitting further document events.
+			entry.db_insert()
+			frappe.db.after_commit.add(partial(_enqueue, entry.name))
 
 
-def _enqueue(*args):
-	frappe.enqueue(JOB, event_args=list(args))
+def _enqueue(delivery):
+	try:
+		frappe.enqueue(JOB, delivery=delivery)
+	except Exception:
+		frappe.logger().warning("Could not enqueue process event %s; pending retry", delivery)
+
+
+def sweep():
+	for delivery in frappe.get_all(OUTBOX, filters={"failed": 0}, pluck="name"):
+		_enqueue(delivery)
 
 
 def _unique(row):
@@ -98,13 +109,27 @@ def _one(filters):
 
 
 @process_work
-def execute(event_args):
-	try:
-		return _dispatch(event_args)
-	except frappe.QueryDeadlockError:
-		# MariaDB can reject the locking read after another worker committed
-		# the start (1020). _dispatch rolled back. Recheck all permissions too.
-		return _dispatch(event_args)
+def execute(delivery):
+	"""Consume the locked envelope and its effect in the same worker transaction."""
+	for attempt in range(2):
+		try:
+			raw = frappe.db.get_value(OUTBOX, {"name": delivery, "failed": 0}, "event_args", for_update=True)
+			if not raw:
+				return
+			result = _dispatch(json.loads(raw))
+			frappe.db.delete(OUTBOX, {"name": delivery})
+			return result
+		except frappe.QueryDeadlockError:
+			# MariaDB can reject the locking read after a concurrent start (1020).
+			frappe.db.rollback()
+			if attempt:
+				raise
+		except Exception:
+			frappe.db.rollback()
+			# Do not replay denied or invalid work if permissions later change.
+			frappe.db.set_value(OUTBOX, delivery, "failed", 1)
+			frappe.db.commit()
+			raise
 
 
 def _dispatch(event_args):
@@ -160,8 +185,5 @@ def _dispatch(event_args):
 		doc.flags.event_insert = _INSERT
 		doc.insert()
 		return automatic.start(doc.name).name
-	except Exception:
-		frappe.db.rollback()
-		raise
 	finally:
 		frappe.set_user(worker)

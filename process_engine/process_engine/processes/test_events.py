@@ -1,5 +1,6 @@
 """Synthetic source events with real commits and independent worker connections."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest import TestCase
@@ -21,6 +22,7 @@ class TestEvents(TestCase):
 		frappe.set_user("Administrator")
 		self.key = "signal_" + uuid4().hex[:12]
 		self.created = []
+		self.enqueue = events._enqueue
 		self.addCleanup(self.cleanup)
 		for module in (deadlines, events):
 			mock = patch.object(module, "_enqueue")
@@ -33,6 +35,9 @@ class TestEvents(TestCase):
 		frappe.db.rollback()
 		frappe.set_user("Administrator")
 		try:
+			for entry in frappe.get_all(events.OUTBOX, fields=["name", "event_args"]):
+				if json.loads(entry.event_args)[3] == self.key:
+					frappe.db.delete(events.OUTBOX, {"name": entry.name})
 			for name in frappe.get_all(automatic.INSTANCE, filters={"prozess_typ": self.key},
 				pluck="name", order_by="creation desc"):
 				frappe.delete_doc(automatic.INSTANCE, name, force=True)
@@ -84,10 +89,21 @@ class TestEvents(TestCase):
 		self.source = self.insert({"doctype": "Note", "title": self.key, "content": "Sample"})
 		self.queue.assert_not_called()
 		frappe.db.commit()
-		jobs = {call.args[2]: call.args for call in self.queue.call_args_list}
+		jobs = {}
+		for call in self.queue.call_args_list:
+			delivery = call.args[0]
+			args = json.loads(frappe.db.get_value(events.OUTBOX, delivery, "event_args"))
+			jobs[args[2]] = delivery
 		self.start = jobs["after_insert"]
 		self.update = jobs["on_update"]
 		self.queue.reset_mock()
+
+	def capture(self, method):
+		self.queue.reset_mock()
+		events.capture(self.source, method)
+		frappe.db.commit()
+		self.queue.assert_called_once()
+		return self.queue.call_args.args[0]
 
 	def test_inspection_race_replay_and_correction(self):
 		self.fixture()
@@ -96,20 +112,22 @@ class TestEvents(TestCase):
 		site, sites_path = frappe.local.site, frappe.local.sites_path
 		barrier = Barrier(2, timeout=30)
 
-		def compete():
+		second = self.capture("after_insert")
+
+		def compete(delivery):
 			frappe.init(site=site, sites_path=sites_path)
 			try:
 				frappe.connect()
 				connection = frappe.db.sql("select connection_id()")[0][0]
 				barrier.wait()
-				result = events.execute(self.start)
+				result = events.execute(delivery)
 				frappe.db.commit()
 				return connection, result
 			finally:
 				frappe.destroy()
 
 		with ThreadPoolExecutor(max_workers=2) as pool:
-			a, b = [f.result(timeout=60) for f in [pool.submit(compete) for _ in range(2)]]
+			a, b = [f.result(timeout=60) for f in [pool.submit(compete, job) for job in (self.start, second)]]
 		self.assertNotEqual(a[0], b[0])
 		self.assertEqual(sum(bool(x) for x in (a[1], b[1])), 1)
 		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 1)
@@ -118,8 +136,8 @@ class TestEvents(TestCase):
 		doc.save()
 		frappe.db.commit()
 		before = automatic._locked(doc.name).as_dict()
-		self.assertIsNone(events.execute(self.start))
-		follow = automatic._locked(events.execute(self.update))
+		self.assertIsNone(events.execute(self.capture("after_insert")))
+		follow = automatic._locked(events.execute(self.capture("on_update")))
 		self.assertEqual(follow.previous_instance, doc.name)
 		follow.previous_instance = None
 		follow.event_identity = None
@@ -173,7 +191,7 @@ class TestEvents(TestCase):
 		frappe.delete_doc(automatic.INSTANCE, other.name, force=True)
 		row = next(r for r in automatic._locked(name).aufgaben if r.step_key == "reply")
 		deadlines.change(name, row.name, "cancel_wait", {"confirm": True})
-		self.assertIsNone(events.execute(self.update))
+		self.assertIsNone(events.execute(self.capture("on_update")))
 		self.assertEqual(automatic._locked(name).aufgaben[row.idx - 1].wait_state, "cancelled")
 
 	def test_revoke_after_commit_and_rollback(self):
@@ -189,7 +207,8 @@ class TestEvents(TestCase):
 		events.capture(self.source, "after_insert")
 		frappe.db.commit()
 		self.queue.assert_called_once()
-		args = self.queue.call_args.args
+		delivery = self.queue.call_args.args[0]
+		args = json.loads(frappe.db.get_value(events.OUTBOX, delivery, "event_args"))
 		self.assertEqual(args[-1], user.name)
 		frappe.set_user("Administrator")
 		frappe.share.remove("Note", self.source.name, user.name)
@@ -197,7 +216,7 @@ class TestEvents(TestCase):
 		self.assertFalse(self.source.has_permission("read", user=user.name))
 		with patch.object(events, "_one") as lookup:
 			with self.assertRaises(frappe.PermissionError):
-				events.execute(args)
+				events.execute(delivery)
 			lookup.assert_not_called()
 		self.assertEqual(frappe.session.user, "Administrator")
 		self.assertFalse(frappe.db.exists(automatic.INSTANCE, {"prozess_typ": self.key}))
@@ -278,6 +297,61 @@ class TestEvents(TestCase):
 		source.save()
 		frappe.db.commit()
 		self.queue.assert_called_once()
-		instance = automatic._locked(events.execute(self.queue.call_args.args))
+		instance = automatic._locked(events.execute(self.queue.call_args.args[0]))
 		self.assertEqual(instance.started_by, manager)
 		self.assertEqual(automatic._payload(instance), {"received": 7})
+
+	def test_pending_sibling_and_sweep_keep_original_condition(self):
+		self.fixture(survey=True)
+		name = events.execute(self.start)
+		frappe.db.commit()
+		audit = next(r for r in automatic._locked(name).aufgaben if r.step_key == "audit")
+		job = (name, audit.name, audit.wait_generation)
+		self.wait_queue.assert_any_call(*job)
+		events.execute(self.update)
+		frappe.db.commit()
+		self.wait_queue.reset_mock()
+		deadlines.sweep()
+		self.wait_queue.assert_any_call(*job)
+		deadlines.execute(*job)
+		frappe.db.commit()
+		deadlines.execute(*job)
+		current = next(r for r in automatic._locked(name).aufgaben if r.name == audit.name)
+		self.assertFalse(current.erfuellt)
+		self.assertEqual(current.wait_state, "review")
+		self.assertEqual(current.faellig_am, audit.faellig_am)
+
+	def test_redelivered_wake_cannot_switch_instances(self):
+		self.fixture(survey=True)
+		name = events.execute(self.start)
+		self.assertEqual(events.execute(self.update), name)
+		deadlines.wake(name, "audit", {"received": 1})
+		doc = automatic._locked(name)
+		doc.status = "Abgeschlossen"
+		doc.save()
+		frappe.db.commit()
+		other = frappe.get_doc({"doctype": automatic.INSTANCE, "prozess_typ": self.key,
+			"quelle_doctype": "Note", "quelle_name": self.source.name, "orchestrator_backend": "local"}).insert()
+		automatic.start(other.name)
+		frappe.db.commit()
+		self.assertIsNone(events.execute(self.update))
+		self.assertFalse(any(r.erfuellt for r in automatic._locked(other.name).aufgaben))
+		self.assertEqual(events.execute(self.capture("on_update")), other.name)
+
+	def test_broker_failure_does_not_interrupt_commit(self):
+		self.fixture()
+		self.queue.side_effect = self.enqueue
+		with patch.object(frappe, "enqueue", side_effect=[ConnectionError(), None]) as broker:
+			source = self.insert({"doctype": "Note", "title": self.key + "_retry", "content": "Sample"})
+			frappe.db.commit()
+			self.assertEqual(broker.call_count, 2)
+			delivery = broker.call_args_list[0].kwargs["delivery"]
+		self.assertTrue(frappe.db.exists("Note", source.name))
+		self.assertTrue(frappe.db.exists(events.OUTBOX, delivery))
+		with patch.object(frappe, "enqueue") as broker:
+			events.sweep()
+			broker.assert_any_call(events.JOB, delivery=delivery)
+		instance = automatic._locked(events.execute(delivery))
+		self.assertEqual(instance.quelle_name, source.name)
+		frappe.db.commit()
+		self.assertFalse(frappe.db.exists(events.OUTBOX, delivery))

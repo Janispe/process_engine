@@ -165,3 +165,11 @@ copying source data into a process. The event requires source read access and th
 Missing or ambiguous matches do nothing. Local process actions and worker
 jobs suppress event capture during their own writes. Events are queued
 after commit. Queue delivery requires a running worker.
+
+Each trigger delivery is stored in the internal Prozess Ereignis outbox in
+the source transaction. Every five minutes the scheduler retries pending
+deliveries, including those missed during a queue outage. Workers lock and
+consume the entry in the same transaction as the process change. Replaying a
+consumed ID has no effect. Worker failures are marked for investigation and
+excluded from the sweep. A signal preserves condition inputs of other open
+waits until their inputs change again, including checks queued before the signal.

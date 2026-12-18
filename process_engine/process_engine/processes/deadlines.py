@@ -13,7 +13,7 @@ from .task_registry import step_handler_key
 
 WAIT = "wait_until"
 _INTERNAL = object()
-PROTECTED = ("deadline_anchor", "wait_generation", "wait_override", "wait_pending", "wait_state")
+PROTECTED = ("deadline_anchor", "wait_generation", "wait_override", "wait_pending", "wait_state", "wait_inputs")
 OPEN = ("waiting", "review")
 
 
@@ -139,6 +139,10 @@ def _inputs(step, payload):
 	return json.dumps({key: payload[key] for key in keys if key in payload}, sort_keys=True)
 
 
+def _condition_inputs(doc, row):
+	return json.loads(row.wait_inputs) if row.wait_inputs else automatic._payload(doc)
+
+
 def _other_open_wait(doc, row):
 	# A signal addresses one step. Newly released successors still follow normal scheduling.
 	return (
@@ -169,10 +173,15 @@ def sync(engine, doc):
 				row.wait_generation += 1
 			row.wait_state, row.wait_pending = "blocked", 0
 			continue
-		input_changed = (
-			step.wait_when and not _other_open_wait(doc, row)
-			and _inputs(step, payload) != _inputs(step, automatic._payload(old))
-		)
+		previous = _inputs(step, automatic._payload(old))
+		input_changed = step.wait_when and _inputs(step, payload) != previous
+		if input_changed and _other_open_wait(doc, row):
+			# Pending jobs and normal deadlines must see their own condition inputs,
+			# even when a sibling signal changed the shared instance payload.
+			row.wait_inputs = row.wait_inputs or previous
+			input_changed = False
+		elif input_changed or row.wait_state not in OPEN:
+			row.wait_inputs = None
 		if changed or row.wait_state not in OPEN or input_changed:
 			row.wait_generation = (row.wait_generation or 0) + 1
 			row.wait_state = "waiting"
@@ -268,6 +277,7 @@ def wake(name, step_key, values):
 	if step.wait_when and not conditions.matches(conditions.parse(step.wait_when), {}, payload):
 		return
 	doc.payload_json = frappe.as_json(payload)
+	row.wait_inputs = None
 	row.wait_pending = 0
 	row.wait_generation += 1
 	row.wait_state = "done"
@@ -300,7 +310,7 @@ def _verify_completion(name, row_name, version, generation, *, event=False):
 	payload = automatic._payload(doc)
 	due = _due_date(engine, doc, step, row, payload)
 	if not engine._is_task_unlocked(doc, row) or not (
-		conditions.matches(conditions.parse(step.wait_when), {}, payload)
+		conditions.matches(conditions.parse(step.wait_when), {}, _condition_inputs(doc, row))
 		if step.wait_when else event or (due and due <= getdate())
 	):
 		frappe.throw(_("Freigabe, Termin oder Bedingung hat sich beim Speichern geändert."))
@@ -320,7 +330,7 @@ def execute(name, row_name, generation):
 		frappe.set_user(doc.started_by)
 		automatic._authorize(doc, doc.started_by)
 		row.wait_pending = 0
-		if not step.wait_when or conditions.matches(conditions.parse(step.wait_when), {}, automatic._payload(doc)):
+		if not step.wait_when or conditions.matches(conditions.parse(step.wait_when), {}, _condition_inputs(doc, row)):
 			row.wait_state = "done"
 			row.status = "Erledigt"
 		elif _due(row):
