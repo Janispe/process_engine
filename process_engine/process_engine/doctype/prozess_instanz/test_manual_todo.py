@@ -29,7 +29,10 @@ class TestManualTodo(FrappeTestCase):
 				{"step_key": step, "titel": title, "task_type": "manual_check", "pflicht": 1}
 				for step, title in zip(("first", "second"), labels)
 			],
-			"schritt_io": [] if parallel else [
+			"payload_field_specs": [{"fieldname": "revision", "fieldtype": "Data", "label": "Revision"}],
+			"schritt_io": [
+				{"step_key": "second", "kind": "payload_input", "target": "revision"}
+			] if parallel else [
 				{"step_key": "second", "kind": "step_input", "target": "first"}
 			],
 		})
