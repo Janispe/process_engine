@@ -15,6 +15,10 @@ _INSERT = object()
 INSTANCE = "Prozess Instanz"
 OUTBOX = "Prozess Ereignis"
 TRIGGER = "Prozess Trigger Definition"
+RULE_FIELDS = (
+	"key", "source_doctype", "source_event", "event_action", "wait_step", "previous_type",
+	"payload_template", "input_mapping_json", "visibility_when",
+)
 JOB = "process_engine.process_engine.processes.events.execute"
 
 
@@ -29,6 +33,29 @@ def process_work(fn):
 			_PROCESS.reset(token)
 
 	return guarded
+
+
+def rule_digest(row):
+	# A parent save also touches unrelated child timestamps.
+	values = [row.get(field) or "" for field in RULE_FIELDS]
+	return sha256(json.dumps(values).encode()).hexdigest()
+
+
+def reserved_pairs(exclude_type=None):
+	from .engine import _PROCESS_RUNTIMES
+
+	def pair(row):
+		return (row.source_doctype or "").strip(), (row.key or "").strip()
+
+	taken = {pair(row) for config in _PROCESS_RUNTIMES.values() for row in config.triggers or ()}
+	active = frappe.get_all("Prozess Typ", filters={"is_active": 1}, pluck="name")
+	others = [name for name in active if name != exclude_type]
+	if others:
+		rows = frappe.get_all(TRIGGER, filters={
+			"parenttype": "Prozess Typ", "parentfield": "triggers", "parent": ["in", others],
+		}, fields=["source_doctype", "key"])
+		taken.update(pair(row) for row in rows)
+	return taken
 
 
 def validate_trigger(row):
@@ -70,12 +97,12 @@ def capture(doc, method):
 	rows = frappe.get_all(TRIGGER, filters={
 		"parenttype": "Prozess Typ", "parentfield": "triggers",
 		"source_doctype": doc.doctype, "source_event": method,
-	}, fields=["parent", "name", "modified"])
+	}, fields=["parent", "name", *RULE_FIELDS])
 	if not rows or not frappe.has_permission(doc.doctype, "read", doc=doc, user=actor):
 		return
 	for row in rows:
 		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
-			args = [doc.doctype, doc.name, method, row.parent, row.name, str(row.modified), actor]
+			args = [doc.doctype, doc.name, method, row.parent, row.name, rule_digest(row), actor]
 			entry = frappe.get_doc({"doctype": OUTBOX, "event_args": json.dumps(args), "failed": 0})
 			# Internal record in the source transaction, without emitting further document events.
 			entry.db_insert()
@@ -136,7 +163,7 @@ def _dispatch(event_args):
 	from . import ProcessTrigger, automatic, deadlines, ensure_process_runtimes_registered
 	from .triggers import _build_payload
 
-	doctype, name, method, typ, trigger_name, modified, actor = event_args
+	doctype, name, method, typ, trigger_name, digest, actor = event_args
 	worker = frappe.session.user
 	try:
 		if not actor or actor == "Guest" or not frappe.db.get_value("User", actor, "enabled"):
@@ -150,7 +177,7 @@ def _dispatch(event_args):
 		row = next((t for t in parent.triggers if t.name == trigger_name), None)
 		if not parent.is_active or not row or row.source_doctype != doctype or row.source_event != method:
 			return
-		if str(row.modified) != modified or not _unique(row):
+		if rule_digest(row) != digest or not _unique(row):
 			return
 		validate_trigger(row)
 		template = (row.payload_template or "").strip()

@@ -4,7 +4,7 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
-from process_engine.process_engine.processes.events import validate_trigger
+from process_engine.process_engine.processes.events import reserved_pairs, rule_digest, validate_trigger
 from process_engine.process_engine.processes.conditions import validate_row
 
 
@@ -13,9 +13,7 @@ def _event_rules(doc):
 	if not doc:
 		return []
 	return [
-		(row.name, row.key, row.source_doctype, row.source_event, row.event_action,
-			row.wait_step, row.previous_type, row.payload_template, row.input_mapping_json,
-			row.visibility_when, row.button_label, row.button_group)
+		(row.name, rule_digest(row), row.button_label, row.button_group)
 		for row in doc.triggers or [] if row.source_event
 	]
 
@@ -30,7 +28,7 @@ class ProzessTyp(Document):
 		self._validate_plugin_keys_unique()
 
 	def _validate_trigger_uniqueness(self) -> None:
-		seen: set[tuple[str, str]] = set()
+		seen = reserved_pairs(self.name) if self.is_active and self.triggers else set()
 		for t in self.get("triggers") or []:
 			validate_row(t, "visibility_when")
 			validate_trigger(t)

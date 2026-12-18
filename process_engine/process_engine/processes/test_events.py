@@ -237,17 +237,19 @@ class TestEvents(TestCase):
 		frappe.db.commit()
 		self.queue.assert_called_once()
 
+	def make_user(self, label, role):
+		return self.insert({"doctype": "User", "email": label + self.key + "@example.com",
+			"first_name": label, "send_welcome_email": 0, "roles": [{"role": role}]}).name
+
+	def make_editor(self):
+		role = next(p.role for p in frappe.get_meta("Prozess Typ").permissions
+			if p.create and p.write and p.role != "System Manager")
+		return self.make_user("Editor", role), role
+
 	def test_only_managers_can_configure_automatic_transfers(self):
 		self.fixture()
-		editor_role = next(p.role for p in frappe.get_meta("Prozess Typ").permissions
-			if p.create and p.write and p.role != "System Manager")
-
-		def user(label, role):
-			return self.insert({"doctype": "User", "email": label + self.key + "@example.com",
-				"first_name": label, "send_welcome_email": 0, "roles": [{"role": role}]}).name
-
-		editor = user("Editor", editor_role)
-		manager = user("Manager", "System Manager")
+		editor, editor_role = self.make_editor()
+		manager = self.make_user("Manager", "System Manager")
 		source = self.insert({"doctype": "Role Profile", "role_profile": self.key,
 			"roles": [{"role": editor_role}]})
 		frappe.set_user(manager)
@@ -355,3 +357,43 @@ class TestEvents(TestCase):
 		self.assertEqual(instance.quelle_name, source.name)
 		frappe.db.commit()
 		self.assertFalse(frappe.db.exists(events.OUTBOX, delivery))
+
+	def test_pending_event_survives_desk_edit_but_not_mapping_change(self):
+		self.fixture()
+		editor, _ = self.make_editor()
+		frappe.set_user(editor)
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[1].button_label = "Revised"
+		typ.save()
+		frappe.db.commit()
+		frappe.set_user("Administrator")
+		name = events.execute(self.start)
+		self.assertTrue(name)
+		doc = automatic._locked(name)
+		doc.status = "Abgeschlossen"
+		doc.save()
+		typ.reload()
+		typ.triggers[2].input_mapping_json = '{"received":{"kind":"fixed","value":2}}'
+		typ.save()
+		frappe.db.commit()
+		self.assertIsNone(events.execute(self.update))
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 1)
+		self.assertTrue(events.execute(self.capture("on_update")))
+
+	def test_editor_cannot_shadow_active_trigger(self):
+		self.fixture()
+		editor, _ = self.make_editor()
+		frappe.set_user(editor)
+		self.assertNotIn("System Manager", frappe.get_roles())
+		data = {"doctype": "Prozess Typ", "name1": self.key + "_other", "label": "Other",
+			"is_active": 1, "triggers": [{"source_doctype": "Note", "key": " " + self.key,
+				"button_label": "Desk"}]}
+		with self.assertRaisesRegex(frappe.ValidationError, "Doppelter Trigger"):
+			frappe.get_doc(data).insert()
+		other = self.insert(dict(data, is_active=0))
+		other.is_active = 1
+		with self.assertRaisesRegex(frappe.ValidationError, "Doppelter Trigger"):
+			other.save()
+		frappe.db.commit()
+		frappe.set_user("Administrator")
+		self.assertTrue(events.execute(self.start))

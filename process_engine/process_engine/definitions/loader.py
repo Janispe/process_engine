@@ -5,7 +5,7 @@ from pathlib import Path
 import frappe
 
 from ..processes import ProcessPluginRegistry, ProcessRuntimeConfig, ensure_process_runtimes_registered
-from ..processes.engine import _PROCESS_RUNTIMES
+from ..processes.events import reserved_pairs
 from ..processes.task_registry import TaskHandlerContext
 from .schema import (
 	TYPE, VERSION, canonical, child, definition, digest, envelope, fields, parse, require, root, segment,
@@ -87,15 +87,8 @@ def _check_trigger_ids(pending):
 
 	# _runtime registered code runtimes during preflight. Read active DB rows
 	# directly so a temporarily missing plugin cannot hide an occupied ID.
-	taken = {pair(row) for config in _PROCESS_RUNTIMES.values() for row in config.triggers or ()}
-	active = frappe.get_all(TYPE, filters={"is_active": 1}, pluck="name")
-	if active:
-		rows = frappe.get_all(
-			"Prozess Trigger Definition",
-			filters={"parenttype": TYPE, "parentfield": "triggers", "parent": ["in", active]},
-			fields=["source_doctype", "key"],
-		)
-		taken.update(pair(row) for row in rows)
+
+	taken = reserved_pairs()
 	for row in incoming:
 		source, key = pair(row)
 		require(source and key, "Empty trigger source or key")
