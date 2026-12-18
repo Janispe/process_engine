@@ -222,6 +222,8 @@ using a button. Cancelled sources and cancelled instances are excluded.
 
 * **Neu starten** confirms each independent start. If a response is lost,
   repeat the pending request in the same tab to recover the original result.
+  If the source or rule has changed, check existing instances before discarding
+  the saved request. Discarding sends no start. Click again for a fresh action.
 * **Vorhandenen öffnen** opens the only readable open match, offers a choice
   for multiple matches and reports when none is available. It never creates.
 * **Starten oder öffnen** also starts when there are no open matches and the

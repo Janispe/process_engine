@@ -37,11 +37,9 @@
 			&& !frm.is_dirty() && frm.doc.docstatus !== 2 && frm.doc.modified === trigger.modified;
 	}
 
-	function confirmStart(retry) {
+	function confirmAction(question) {
 		return new Promise((resolve) => {
-			const dialog = frappe.confirm(retry
-				? __("Ergebnis des letzten Starts unbekannt. Dieselbe Startanfrage wiederholen?")
-				: __("Einen neuen Vorgang starten?"),
+			const dialog = frappe.confirm(question,
 				() => resolve(true), () => resolve(false));
 			dialog.$wrapper.one("hidden.bs.modal", () => resolve(false));
 		});
@@ -78,15 +76,25 @@
 			const pendingStart = JSON.parse(window.sessionStorage.getItem(key) || "null");
 			const picker = trigger.desk_action === "Auswählen";
 			const changed = pendingStart && pendingStart.revision !== trigger.revision;
-			if (changed) {
-				frappe.msgprint(__("Die Startregel oder Quelle hat sich geändert. Bitte den letzten Start prüfen."));
-				if (!picker && trigger.desk_action !== "Vorhandenen öffnen") return;
+			if (changed && trigger.desk_action !== "Vorhandenen öffnen") {
+				const discard = await confirmAction(__(
+					"Regel oder Quelle geändert. Der letzte Start könnte erfolgreich gewesen sein. " +
+					"Haben Sie die vorhandenen Vorgänge geprüft und möchten die gespeicherte Anfrage verwerfen? " +
+					"Dies startet keinen Vorgang."
+				));
+				if (!valid()) return;
+				if (discard) {
+					window.sessionStorage.removeItem(key);
+					frappe.show_alert(__("Anfrage verworfen. Für eine neue Aktion erneut klicken."));
+					return;
+				}
+				if (!picker) return;
 			}
 			let create = start || trigger.desk_action === "Starten oder öffnen";
 			if (pendingStart && !changed) {
-				create = await confirmStart(true);
+				create = await confirmAction(__("Ergebnis des letzten Starts unbekannt. Dieselbe Startanfrage wiederholen?"));
 				if (!create && !picker) return;
-			} else if (start && !await confirmStart()) return;
+			} else if (start && !await confirmAction(__("Einen neuen Vorgang starten?"))) return;
 			let selection;
 			while (valid()) {
 				const args = { trigger_id: trigger.trigger_id, source_name: name, revision: trigger.revision };
@@ -113,7 +121,7 @@
 				const choice = await choose(message);
 				if (!choice || !valid()) return;
 				create = choice === "new";
-				if (create && !await confirmStart()) return;
+				if (create && !await confirmAction(__("Einen neuen Vorgang starten?"))) return;
 				selection = create ? null : choice;
 			}
 		} finally {

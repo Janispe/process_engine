@@ -178,3 +178,26 @@ test("declining a failed start retry still allows read-only selection", async ()
 	assert.equal(starts, 1);
 	assert.deepEqual(form.routes, [["Form", "Prozess Instanz", "One"]]);
 });
+
+test("discard a stale rejected request separately before a fresh confirmed start", async () => {
+	const requests = [];
+	const form = actions("Neu starten", async (args) => {
+		requests.push(args);
+		if (requests.length === 1) throw Error("stale revision");
+		return { message: { open: "Fresh" } };
+	});
+	form.revision = "original";
+	await form.refresh();
+	await form.handlers[0]();
+	form.revision = "changed";
+	await form.refresh();
+	await form.handlers[0]();
+	assert.equal(requests.length, 1);
+	assert.match(form.prompts[1], /verwerfen/);
+	await form.handlers[0]();
+	assert.match(form.prompts[2], /neuen Vorgang starten/);
+	assert.equal(requests.length, 2);
+	assert.notEqual(requests[0].intent, requests[1].intent);
+	assert.equal(requests[1].revision, "changed");
+	assert.deepEqual(form.routes, [["Form", "Prozess Instanz", "Fresh"]]);
+});
