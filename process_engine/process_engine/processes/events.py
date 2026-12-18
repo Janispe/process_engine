@@ -69,16 +69,26 @@ def capture(doc, method):
 	rows = frappe.get_all(TRIGGER, filters={
 		"parenttype": "Prozess Typ", "parentfield": "triggers",
 		"source_doctype": doc.doctype, "source_event": method,
-	}, fields=["parent", "name"])
-	if not rows or not doc.has_permission("read"):
+	}, fields=["parent", "name", "modified"])
+	if not rows or not frappe.has_permission(doc.doctype, "read", doc=doc, user=actor):
 		return
 	for row in rows:
 		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
-			frappe.db.after_commit.add(partial(_enqueue, doc.doctype, doc.name, method, row.parent, row.name, actor))
+			frappe.db.after_commit.add(partial(
+				_enqueue, doc.doctype, doc.name, method, row.parent, row.name, str(row.modified), actor
+			))
 
 
 def _enqueue(*args):
 	frappe.enqueue(JOB, event_args=list(args))
+
+
+def _unique(row):
+	candidates = frappe.get_all(TRIGGER, filters={
+		"parenttype": "Prozess Typ", "parentfield": "triggers", "source_doctype": row.source_doctype,
+	}, fields=["parent", "key", "name"])
+	return [item.name for item in candidates if item.key.strip() == row.key.strip()
+		and frappe.db.get_value("Prozess Typ", item.parent, "is_active")] == [row.name]
 
 
 def _one(filters):
@@ -89,11 +99,10 @@ def _one(filters):
 
 @process_work
 def execute(event_args):
-	from . import automatic, deadlines
-	from . import ProcessTrigger, ensure_process_runtimes_registered
+	from . import ProcessTrigger, automatic, deadlines, ensure_process_runtimes_registered
 	from .triggers import _build_payload
 
-	doctype, name, method, typ, trigger_name, actor = event_args
+	doctype, name, method, typ, trigger_name, modified, actor = event_args
 	worker = frappe.session.user
 	try:
 		if not actor or actor == "Guest" or not frappe.db.get_value("User", actor, "enabled"):
@@ -106,6 +115,8 @@ def execute(event_args):
 		parent = frappe.get_doc("Prozess Typ", typ)
 		row = next((t for t in parent.triggers if t.name == trigger_name), None)
 		if not parent.is_active or not row or row.source_doctype != doctype or row.source_event != method:
+			return
+		if str(row.modified) != modified or not _unique(row):
 			return
 		validate_trigger(row)
 		template = (row.payload_template or "").strip()

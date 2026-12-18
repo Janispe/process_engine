@@ -5,10 +5,8 @@ import json
 from typing import Callable, Any
 
 import frappe
-
-from . import events
 from frappe import _
-from . import automatic, conditions, deadlines
+from . import automatic, conditions, deadlines, events
 from frappe.model.document import Document
 from frappe.utils import add_days, get_datetime, getdate, now_datetime, today
 

@@ -8,11 +8,10 @@ from hashlib import sha256
 from uuid import uuid4
 
 import frappe
-
-from . import events
 from frappe import _
 from frappe.utils import add_to_date, get_datetime, getdate, now_datetime
 
+from . import events
 from .task_registry import PythonActionTaskHandler, extract_task_config, step_handler_key
 
 INSTANCE = "Prozess Instanz"
