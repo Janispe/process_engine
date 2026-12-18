@@ -5,6 +5,8 @@ import json
 from typing import Callable, Any
 
 import frappe
+
+from . import events
 from frappe import _
 from . import automatic, conditions, deadlines
 from frappe.model.document import Document
@@ -265,6 +267,8 @@ def get_runtime_config_for_typ(prozess_typ_name: str) -> ProcessRuntimeConfig | 
 
 	triggers = []
 	for t in typ.triggers or []:
+		if t.get("source_event"):
+			continue
 		try:
 			condition = conditions.parse(t.get("visibility_when"))
 		except ValueError:
@@ -370,13 +374,17 @@ class ProcessEngine:
 			return cls.for_instance(doc)
 		return cls.for_doctype(doctype)
 
+	@events.process_work
 	def before_insert(self, doc: Document) -> None:
 		self._ensure_orchestrator_backend_default(doc)
 		self._ensure_process_type_default(doc)
 		self._ensure_process_version_and_seed_tasks(doc)
 		self._ensure_task_detail_rows(doc)
 
+	@events.process_work
 	def validate(self, doc: Document) -> None:
+		if doc.doctype == automatic.INSTANCE:
+			events.protect_links(doc)
 		self._ensure_orchestrator_backend_default(doc)
 		self._validate_orchestrator_backend_lock(doc)
 		self._ensure_process_type_default(doc)
@@ -410,11 +418,13 @@ class ProcessEngine:
 		if (doc.get(self.config.status_fieldname) or "").strip() in {STATUS_ABGESCHLOSSEN, STATUS_ABGESCHLOSSEN_BYPASS}:
 			self.validate_completion(doc)
 
+	@events.process_work
 	def after_insert(self, doc: Document) -> None:
 		self._ensure_task_detail_rows(doc)
 		if self.is_temporal_backend(doc):
 			ensure_workflow_started(doc, actor=frappe.session.user)
 
+	@events.process_work
 	def on_update(self, doc: Document) -> None:
 		self._ensure_todos_if_started(doc)
 		automatic.enqueue_ready(self, doc)
@@ -432,6 +442,7 @@ class ProcessEngine:
 					indicator="orange",
 				)
 
+	@events.process_work
 	def on_submit(self, doc: Document) -> None:
 		self.validate_completion(doc)
 		self.trigger_paperless_export_for_files(doc)
@@ -607,6 +618,7 @@ class ProcessEngine:
 				return row
 		frappe.throw(_("Aufgabenzeile nicht gefunden: {0}").format(needle))
 
+	@events.process_work
 	def dispatch_local(self, doc: Document, action: str, payload: dict[str, Any] | None = None, actor: str = "") -> dict:
 		payload = payload or {}
 		a = (action or "").strip()

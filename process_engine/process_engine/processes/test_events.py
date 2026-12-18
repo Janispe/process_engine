@@ -1,0 +1,167 @@
+"""Synthetic source events with real commits and independent worker connections."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest import TestCase
+from unittest.mock import patch
+from uuid import uuid4
+
+import frappe
+
+from . import automatic, deadlines, events
+from .engine import get_runtime_config_for_typ
+from ..definitions.schema import definition, fields
+from ..doctype.prozess_version.prozess_version import activate_version
+
+
+class TestEvents(TestCase):
+	def setUp(self):
+		self.user = frappe.session.user
+		frappe.set_user("Administrator")
+		self.key = "signal_" + uuid4().hex[:12]
+		self.created = []
+		self.addCleanup(self.cleanup)
+		for module in (deadlines, events):
+			mock = patch.object(module, "_enqueue")
+			self.queue = mock.start()
+			self.addCleanup(mock.stop)
+
+	def cleanup(self):
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		try:
+			for name in frappe.get_all(automatic.INSTANCE, filters={"prozess_typ": self.key},
+				pluck="name", order_by="creation desc"):
+				frappe.delete_doc(automatic.INSTANCE, name, force=True)
+			for doctype, name in reversed(self.created):
+				if frappe.db.exists(doctype, name):
+					frappe.delete_doc(doctype, name, force=True)
+			frappe.db.commit()
+		finally:
+			frappe.set_user(self.user)
+
+	def insert(self, data):
+		doc = frappe.get_doc(data).insert()
+		self.created.append((doc.doctype, doc.name))
+		return doc
+
+	def fixture(self, survey=False):
+		rows = [
+			{"key": self.key, "source_event": "after_insert", "event_action": "start"},
+			{"key": self.key + "_desk"},
+		]
+		if survey:
+			rows.append({"key": self.key + "_reply", "source_event": "on_update", "event_action": "wake",
+				"wait_step": "reply", "input_mapping_json": '{"received":{"kind":"fixed","value":1}}'})
+		else:
+			rows.append({"key": self.key + "_amend", "source_event": "on_update",
+				"event_action": "follow_up", "previous_type": self.key})
+		typ = self.insert({"doctype": "Prozess Typ", "name1": self.key, "label": self.key,
+			"is_active": 1, "default_process_type": "Beide",
+			"triggers": [dict(row, source_doctype="Note", button_label=row["key"]) for row in rows]})
+		data = definition(typ)
+		self.assertNotIn("source_event", data["triggers"][1])
+		self.assertEqual(definition(frappe.get_doc({"doctype": typ.doctype, **fields(typ.doctype, data)})), data)
+		self.assertEqual([t.key for t in get_runtime_config_for_typ(self.key).triggers], [self.key + "_desk"])
+		steps = [{"step_key": "inspect", "titel": "Inspection", "task_type": "manual_check", "pflicht": 0}]
+		if survey:
+			steps = [
+				{"step_key": "reply", "titel": "Reply", "task_type": "wait_until", "pflicht": 1,
+					"wait_when": '{"all":[{"field":"payload.received","op":"==","value":1}]}'},
+				{"step_key": "audit", "titel": "Audit", "task_type": "wait_until", "pflicht": 1},
+			]
+		version = self.insert({"doctype": "Prozess Version", "version_key": self.key, "titel": self.key,
+			"prozess_typ": self.key, "runtime_doctype": automatic.INSTANCE, "is_active": 0,
+			"schritte": steps, "payload_field_specs": [
+				{"fieldname": "received", "fieldtype": "Int", "label": "Received"}]})
+		activate_version(version.name)
+		self.source = self.insert({"doctype": "Note", "title": self.key, "content": "Sample"})
+		self.queue.assert_not_called()
+		frappe.db.commit()
+		jobs = {call.args[2]: call.args for call in self.queue.call_args_list}
+		self.start = jobs["after_insert"]
+		self.update = jobs["on_update"]
+		self.queue.reset_mock()
+
+	def test_inspection_race_replay_and_correction(self):
+		self.fixture()
+		self.assertIsNone(events.execute(self.update))
+		frappe.db.commit()
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+		barrier = Barrier(2, timeout=30)
+
+		def compete():
+			frappe.init(site=site, sites_path=sites_path)
+			try:
+				frappe.connect()
+				connection = frappe.db.sql("select connection_id()")[0][0]
+				barrier.wait()
+				result = events.execute(self.start)
+				frappe.db.commit()
+				return connection, result
+			finally:
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			a, b = [f.result(timeout=60) for f in [pool.submit(compete) for _ in range(2)]]
+		self.assertNotEqual(a[0], b[0])
+		self.assertEqual(sum(bool(x) for x in (a[1], b[1])), 1)
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 1)
+		doc = automatic._locked(a[1] or b[1])
+		doc.status = "Abgeschlossen"
+		doc.save()
+		frappe.db.commit()
+		before = automatic._locked(doc.name).as_dict()
+		self.assertIsNone(events.execute(self.start))
+		follow = automatic._locked(events.execute(self.update))
+		self.assertEqual(follow.previous_instance, doc.name)
+		self.assertEqual(before, automatic._locked(doc.name).as_dict())
+		self.assertIsNone(events.execute(self.update))
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 2)
+
+	def test_survey_reply_targets_only_one_wait(self):
+		self.fixture(survey=True)
+		name = events.execute(self.start)
+		self.assertEqual(events.execute(self.update), name)
+		states = {r.step_key: r.wait_state for r in automatic._locked(name).aufgaben}
+		self.assertEqual(states, {"reply": "done", "audit": "waiting"})
+		self.assertIsNone(events.execute(self.update))
+
+	def test_ambiguous_and_cancelled(self):
+		self.fixture(survey=True)
+		name = events.execute(self.start)
+		other = frappe.get_doc({"doctype": automatic.INSTANCE, "prozess_typ": self.key,
+			"quelle_doctype": "Note", "quelle_name": self.source.name, "orchestrator_backend": "local"}).insert()
+		automatic.start(other.name)
+		self.assertIsNone(events.execute(self.update))
+		frappe.delete_doc(automatic.INSTANCE, other.name, force=True)
+		row = next(r for r in automatic._locked(name).aufgaben if r.step_key == "reply")
+		deadlines.change(name, row.name, "cancel_wait", {"confirm": True})
+		self.assertIsNone(events.execute(self.update))
+		self.assertEqual(automatic._locked(name).aufgaben[row.idx - 1].wait_state, "cancelled")
+
+	def test_revoke_after_commit_and_rollback(self):
+		self.fixture()
+		self.source.save()
+		frappe.db.rollback()
+		self.queue.assert_not_called()
+		with patch.object(type(self.source), "check_permission", side_effect=frappe.PermissionError):
+			with self.assertRaises(frappe.PermissionError):
+				events.execute(self.start)
+		self.assertFalse(frappe.db.exists(automatic.INSTANCE, {"prozess_typ": self.key}))
+
+	def test_job_writes_do_not_reenter(self):
+		self.fixture()
+		original = automatic.start
+
+		def start(name):
+			self.source.save()
+			return original(name)
+
+		with patch.object(automatic, "start", start):
+			events.execute(self.start)
+		frappe.db.commit()
+		self.queue.assert_not_called()
+		self.source.save()
+		frappe.db.commit()
+		self.queue.assert_called_once()

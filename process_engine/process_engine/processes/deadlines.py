@@ -5,6 +5,8 @@ from datetime import date, timedelta
 from functools import partial
 
 import frappe
+
+from . import events
 from frappe import _
 from frappe.utils import getdate
 
@@ -241,7 +243,33 @@ def change(name, row_name, action, values):
 	return {"ok": True, "status": doc.status}
 
 
-def _verify_completion(name, row_name, version, generation):
+def wake(name, step_key, values):
+	"""An event can replace a timer, but cannot override a wait condition or a cancellation."""
+	doc = automatic._locked(name)
+	automatic._authorize(doc, frappe.session.user)
+	rows = [r for r in doc.aufgaben if r.step_key == step_key]
+	if len(rows) != 1:
+		return
+	locked = _locked(name, rows[0].name)
+	if not locked:
+		return
+	doc, row, step = locked
+	payload = automatic._payload(doc)
+	payload.update(values)
+	if step.wait_when and not conditions.matches(conditions.parse(step.wait_when), {}, payload):
+		return
+	doc.payload_json = frappe.as_json(payload)
+	row.wait_pending = 0
+	row.wait_generation += 1
+	row.wait_state = "done"
+	row.status = "Erledigt"
+	version, generation = doc.prozess_version, row.wait_generation
+	_save(doc, row)
+	_verify_completion(name, row.name, version, generation, event=True)
+	return name
+
+
+def _verify_completion(name, row_name, version, generation, *, event=False):
 	"""Recheck the uncommitted record after all save hooks, before successor callbacks."""
 	from .engine import ProcessEngine
 
@@ -259,11 +287,12 @@ def _verify_completion(name, row_name, version, generation):
 	due = _due_date(engine, doc, step, row, payload)
 	if not engine._is_task_unlocked(doc, row) or not (
 		conditions.matches(conditions.parse(step.wait_when), {}, payload)
-		if step.wait_when else due and due <= getdate()
+		if step.wait_when else event or (due and due <= getdate())
 	):
 		frappe.throw(_("Freigabe, Termin oder Bedingung hat sich beim Speichern geändert."))
 
 
+@events.process_work
 def execute(name, row_name, generation):
 	"""One locked save. The queue worker commits successful checks."""
 	locked = _locked(name, row_name)

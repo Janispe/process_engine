@@ -8,6 +8,8 @@ from hashlib import sha256
 from uuid import uuid4
 
 import frappe
+
+from . import events
 from frappe import _
 from frappe.utils import add_to_date, get_datetime, getdate, now_datetime
 
@@ -443,6 +445,7 @@ def _calculate(handler, values, config, actor):
 		db.sql, db.commit = sql, commit
 
 
+@events.process_work
 def execute(name, row_name):
 	"""Background job only. Transactions never span the calculation."""
 	worker = frappe.session.user
