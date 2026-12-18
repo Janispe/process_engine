@@ -5,12 +5,13 @@
  "autoname": "hash",
  "engine": "InnoDB",
  "creation": "2026-12-18 00:00:00.000000",
- "modified": "2026-12-18 00:00:00.000000",
+ "modified": "2026-12-18 00:01:00.000000",
  "owner": "Administrator",
  "modified_by": "Administrator",
- "field_order": ["event_args", "failed"],
+ "field_order": ["event_args", "consumed", "failed"],
  "fields": [
   {"fieldname": "event_args", "fieldtype": "Long Text", "label": "Ereignis", "reqd": 1},
+  {"fieldname": "consumed", "fieldtype": "Check", "label": "Verbraucht", "default": "0"},
   {"fieldname": "failed", "fieldtype": "Check", "label": "Verarbeitung fehlgeschlagen", "default": "0"}
  ],
  "permissions": [],

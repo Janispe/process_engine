@@ -173,3 +173,39 @@ consume the entry in the same transaction as the process change. Replaying a
 consumed ID has no effect. Worker failures are marked for investigation and
 excluded from the sweep. A signal preserves condition inputs of other open
 waits until their inputs change again, including checks queued before the signal.
+
+### Repeated follow-ups
+
+Register a pure occurrence identifier through the existing
+`process_engine_runtimes` hook. For example, a server-controlled revision
+ID changes only when a new revision is issued.
+
+```python
+from process_engine.process_engine.processes import ProcessPluginRegistry
+
+def revision(doc, method):
+    before = doc.get_doc_before_save()
+    if before and doc.revision_id != before.revision_id:
+        return doc.revision_id
+
+def register():
+    ProcessPluginRegistry.register_event_cause("revision_issued", revision)
+```
+
+Set `event_action=follow_up`, `previous_type` to the root process type,
+`source_doctype` to the shared source, `source_event=on_update`, and
+`event_cause_key=revision_issued` on the successor type. Use a single stable
+trigger key. Leave the provider key empty for the original one-time behavior.
+The root may use the same type and can be created independently.
+
+Return a stable nonempty opaque string for a new occurrence or None.
+Use trusted, immutable identifiers. Ordinary saves and persistent states
+must not generate new IDs. Providers only identify the occurrence during
+capture. They must have no side effects or workflow logic. Rules targeting
+the same type and source share an occurrence namespace.
+
+The source transaction reserves a hash of the occurrence, source and target
+and binds the only completed chain tip. An occurrence during an open step
+is consumed immediately. The worker rechecks the rule, source, permissions
+and chain under the initiating user. A delayed delivery cannot advance to
+another predecessor. Completed receipts retain only a digest for deduplication.

@@ -36,8 +36,13 @@ class TestEvents(TestCase):
 		frappe.set_user("Administrator")
 		try:
 			for entry in frappe.get_all(events.OUTBOX, fields=["name", "event_args"]):
-				if json.loads(entry.event_args)[3] == self.key:
+				args = json.loads(entry.event_args)
+				if entry.name in getattr(self, "receipts", ()) or (args and args[3] == self.key):
 					frappe.db.delete(events.OUTBOX, {"name": entry.name})
+			if getattr(self, "target", self.key) != self.key:
+				for name in frappe.get_all(automatic.INSTANCE, filters={"prozess_typ": self.target},
+					pluck="name", order_by="creation desc"):
+					frappe.delete_doc(automatic.INSTANCE, name, force=True)
 			for name in frappe.get_all(automatic.INSTANCE, filters={"prozess_typ": self.key},
 				pluck="name", order_by="creation desc"):
 				frappe.delete_doc(automatic.INSTANCE, name, force=True)
@@ -109,27 +114,7 @@ class TestEvents(TestCase):
 		self.fixture()
 		self.assertIsNone(events.execute(self.update))
 		frappe.db.commit()
-		site, sites_path = frappe.local.site, frappe.local.sites_path
-		barrier = Barrier(2, timeout=30)
-
-		second = self.capture("after_insert")
-
-		def compete(delivery):
-			frappe.init(site=site, sites_path=sites_path)
-			try:
-				frappe.connect()
-				connection = frappe.db.sql("select connection_id()")[0][0]
-				barrier.wait()
-				result = events.execute(delivery)
-				frappe.db.commit()
-				return connection, result
-			finally:
-				frappe.destroy()
-
-		with ThreadPoolExecutor(max_workers=2) as pool:
-			a, b = [f.result(timeout=60) for f in [pool.submit(compete, job) for job in (self.start, second)]]
-		self.assertNotEqual(a[0], b[0])
-		self.assertEqual(sum(bool(x) for x in (a[1], b[1])), 1)
+		a, b = self.race(self.start, self.capture("after_insert"))
 		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 1)
 		doc = automatic._locked(a[1] or b[1])
 		doc.status = "Abgeschlossen"
@@ -412,3 +397,181 @@ class TestEvents(TestCase):
 		self.assertEqual(frappe.db.get_value(events.TRIGGER, button.name, "key"), original)
 		frappe.set_user("Administrator")
 		self.assertTrue(events.execute(self.start))
+
+	def repeat(self, separate=False):
+		from . import ProcessPluginRegistry
+
+		self.fixture()
+		self.root = events.execute(self.start)
+		self.close_instance(self.root)
+		self.cause = None
+		self.receipts = set()
+		registry = patch.dict(ProcessPluginRegistry._event_causes)
+		registry.start()
+		self.addCleanup(registry.stop)
+		ProcessPluginRegistry.register_event_cause(self.key, lambda doc, method: self.cause)
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		if separate:
+			# A publication revision has a separate approval workflow.
+			original = typ.triggers.pop()
+			typ.save()
+			typ = self.insert({"doctype": "Prozess Typ", "name1": self.key + "_approval",
+				"label": "Approval", "is_active": 1, "default_process_type": "Beide"})
+			typ.append("triggers", {"key": original.key, "source_doctype": "Note", "button_label": "Revise",
+				"source_event": "on_update", "event_action": "follow_up", "previous_type": self.key})
+			version = self.insert({"doctype": "Prozess Version", "version_key": typ.name, "titel": "Approval",
+				"prozess_typ": typ.name, "runtime_doctype": automatic.INSTANCE, "is_active": 0,
+				"schritt_io": [{"step_key": "approve", "kind": "payload_input", "target": "revision"}],
+				"payload_field_specs": [{"fieldname": "revision", "fieldtype": "Data", "label": "Revision"}],
+				"schritte": [{"step_key": "approve", "titel": "Approve", "task_type": "manual_check", "pflicht": 0}]})
+			activate_version(version.name)
+		typ.triggers[-1].event_cause_key = self.key
+		typ.save()
+		self.target = typ.name
+		data = definition(typ)
+		self.assertEqual(data["triggers"][-1]["event_cause_key"], self.key)
+		self.assertEqual(definition(frappe.get_doc({"doctype": typ.doctype, **fields(typ.doctype, data)})), data)
+		frappe.db.commit()
+
+	def close_instance(self, name):
+		doc = automatic._locked(name)
+		doc.status = "Abgeschlossen"
+		doc.save()
+		frappe.db.commit()
+
+	def signal(self, cause, queued=True):
+		from .recurrence import digest
+
+		self.queue.reset_mock()
+		self.cause = cause
+		self.receipts.add("repeat-" + digest("Note", self.source.name, self.target, cause))
+		self.source.save()
+		frappe.db.commit()
+		if queued:
+			self.queue.assert_called_once()
+			return self.queue.call_args.args[0]
+		self.queue.assert_not_called()
+
+	def test_equipment_reinspection(self):
+		self.repeat()
+		self.signal(None, False)
+		self.cause = "measurement-1"
+		self.source.save()
+		frappe.db.rollback()
+		self.source.reload()
+		self.queue.assert_not_called()
+		first = self.signal("measurement-1")
+		stale = self.signal("measurement-2")
+		self.queue.reset_mock()
+		events.sweep()
+		self.queue.assert_any_call(first)
+		a = events.execute(first)
+		frappe.db.commit()
+		self.signal("measurement-3", False)
+		self.close_instance(a)
+		self.signal("measurement-3", False)
+		self.signal("measurement-1", False)
+		self.assertIsNone(events.execute(first))
+		self.assertIsNone(events.execute(stale))
+		b = events.execute(self.signal("measurement-4"))
+		self.assertEqual(automatic._locked(b).previous_instance, a)
+		self.assertEqual(automatic._locked(a).previous_instance, self.root)
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 3)
+
+	def test_publication_revisions(self):
+		self.repeat(separate=True)
+		a = events.execute(self.signal("revision-2"))
+		self.close_instance(a)
+		b = events.execute(self.signal("revision-3"))
+		self.assertEqual(automatic._locked(b).previous_instance, a)
+		self.assertEqual(automatic._locked(a).previous_instance, self.root)
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.target}), 2)
+
+	def test_competing_follow_up_rules(self):
+		self.repeat()
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.append("triggers", {"key": self.key + "_other", "source_doctype": "Note",
+			"source_event": "on_submit", "event_action": "follow_up", "previous_type": self.key,
+			"button_label": "Review", "event_cause_key": self.key})
+		typ.save()
+		first = self.signal("one")
+		self.cause = "two"
+		second = self.capture("on_submit")
+		self.receipts.add(second)
+		self.race(first, second)
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 2)
+
+	def test_invalid_provider_and_changed_binding(self):
+		self.repeat()
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].event_cause_key = "unregistered.module.path"
+		with self.assertRaises(frappe.ValidationError):
+			typ.save()
+		pending = self.signal("change")
+		frappe.db.set_value(automatic.INSTANCE, self.root, "status", "In Bearbeitung")
+		frappe.db.commit()
+		self.assertIsNone(events.execute(pending))
+		self.close_instance(self.root)
+		frappe.db.set_value(automatic.INSTANCE, self.root, "previous_instance", self.root)
+		self.signal("cycle", False)
+
+	def test_repeated_delivery_permissions_and_rule_change(self):
+		self.repeat()
+		pending = self.signal("denied")
+		entry = frappe.get_doc(events.OUTBOX, pending)
+		entry.event_args = "[]"
+		with self.assertRaises(frappe.PermissionError):
+			entry.save()
+		cls = type(automatic._locked(self.root))
+		with patch.object(cls, "check_permission", side_effect=frappe.PermissionError):
+			with self.assertRaises(frappe.PermissionError):
+				events.execute(pending)
+			self.cause = "blocked"
+			with self.assertRaises(frappe.PermissionError):
+				events.capture(self.source, "on_update")
+		self.assertIsNone(events.execute(pending))
+		self.signal("denied", False)
+		pending = self.signal("changed")
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].event_cause_key = ""
+		typ.save()
+		frappe.db.commit()
+		self.assertIsNone(events.execute(pending))
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 1)
+
+	def test_repeated_ambiguous_source_and_changed_payload(self):
+		self.repeat()
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].payload_template = '{"received": {{ 1 if src.content == "Sample" else 0 }}}'
+		typ.save()
+		pending = self.signal("before")
+		frappe.db.set_value("Note", self.source.name, "content", "Revised")
+		frappe.db.commit()
+		self.assertIsNone(events.execute(pending))
+		self.source.reload()
+		other = frappe.get_doc({"doctype": automatic.INSTANCE, "prozess_typ": self.key,
+			"quelle_doctype": "Note", "quelle_name": self.source.name, "orchestrator_backend": "local"}).insert()
+		self.close_instance(automatic.start(other.name).name)
+		self.signal("ambiguous", False)
+
+	def race(self, first, second):
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+		barrier = Barrier(2, timeout=30)
+
+		def compete(delivery):
+			frappe.init(site=site, sites_path=sites_path)
+			try:
+				frappe.connect()
+				connection = frappe.db.sql("select connection_id()")[0][0]
+				barrier.wait()
+				result = events.execute(delivery)
+				frappe.db.commit()
+				return connection, result
+			finally:
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			a, b = [f.result(timeout=60) for f in [pool.submit(compete, job) for job in (first, second)]]
+		self.assertNotEqual(a[0], b[0])
+		self.assertEqual(sum(bool(x) for x in (a[1], b[1])), 1)
+		return a, b
