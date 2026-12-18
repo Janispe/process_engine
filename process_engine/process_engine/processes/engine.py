@@ -131,6 +131,12 @@ def get_process_runtime_config(doctype: str) -> ProcessRuntimeConfig | None:
 
 
 class ProcessPluginRegistry:
+	_event_causes: dict[str, Callable[[Document, str], str | None]] = {}
+
+	@classmethod
+	def register_event_cause(cls, key: str, fn: Callable[[Document, str], str | None]) -> None:
+		cls._event_causes[key] = fn
+
 	_validators: dict[str, Callable[[Document], None]] = {}
 	_update_hooks: dict[str, Callable[[Document], None]] = {}
 	_completion_blockers: dict[str, Callable[[Document], list[str]]] = {}
@@ -171,6 +177,7 @@ class ProcessPluginRegistry:
 			"completion_blocker": cls._completion_blockers,
 			"custom_handler": cls._custom_handlers,
 			"payload_builder": cls._payload_builders,
+			"event_cause": cls._event_causes,
 			"tag_builder": cls._tag_builders,
 		}
 		return sorted(mapping.get(kind, {}).keys())

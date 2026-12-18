@@ -8,7 +8,7 @@ from hashlib import sha256
 import frappe
 from frappe import _
 
-from . import conditions
+from . import conditions, recurrence
 
 _PROCESS = ContextVar("process_work", default=False)
 _INSERT = object()
@@ -17,7 +17,7 @@ OUTBOX = "Prozess Ereignis"
 TRIGGER = "Prozess Trigger Definition"
 RULE_FIELDS = (
 	"key", "source_doctype", "source_event", "event_action", "wait_step", "previous_type",
-	"payload_template", "input_mapping_json", "visibility_when",
+	"event_cause_key", "payload_template", "input_mapping_json", "visibility_when",
 )
 JOB = "process_engine.process_engine.processes.events.execute"
 
@@ -37,7 +37,8 @@ def process_work(fn):
 
 def rule_digest(row):
 	# A parent save also touches unrelated child timestamps.
-	values = [row.get(field) or "" for field in RULE_FIELDS]
+	values = [row.get(field) or "" for field in RULE_FIELDS
+		if field != "event_cause_key" or row.get(field)]
 	return sha256(json.dumps(values).encode()).hexdigest()
 
 
@@ -60,6 +61,8 @@ def reserved_pairs(exclude_type=None, *, exclude_row=None):
 
 def validate_trigger(row):
 	action = row.event_action
+	if row.get("event_cause_key"):
+		recurrence.provider(row)
 	if not row.source_event and not (action or row.wait_step or row.previous_type):
 		return
 	if (
@@ -86,6 +89,22 @@ def protect_links(doc):
 				frappe.throw(_("Die Ereignisquelle und der Prozesstyp sind unveränderlich."))
 
 
+@process_work
+def _reserve(doc, method, candidates):
+	if not frappe.has_permission(INSTANCE, "create"):
+		return
+	groups = {}
+	for row, args in candidates:
+		if not _unique(row):
+			continue
+		receipt = recurrence.identify(doc, method, row)
+		if receipt:
+			groups.setdefault(receipt, []).append((row, args))
+	for receipt, rules in groups.items():
+		if recurrence.reserve(doc, receipt, rules):
+			frappe.db.after_commit.add(partial(_enqueue, receipt))
+
+
 def capture(doc, method):
 	actor = frappe.session.user
 	if (
@@ -97,16 +116,22 @@ def capture(doc, method):
 	rows = frappe.get_all(TRIGGER, filters={
 		"parenttype": "Prozess Typ", "parentfield": "triggers",
 		"source_doctype": doc.doctype, "source_event": method,
-	}, fields=["parent", "name", *RULE_FIELDS])
+	}, fields=["parent", "name", "button_label", *RULE_FIELDS])
 	if not rows or not frappe.has_permission(doc.doctype, "read", doc=doc, user=actor):
 		return
+	candidates = []
 	for row in rows:
 		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
 			args = [doc.doctype, doc.name, method, row.parent, row.name, rule_digest(row), actor]
+			if row.event_cause_key:
+				candidates.append((row, args))
+				continue
 			entry = frappe.get_doc({"doctype": OUTBOX, "event_args": json.dumps(args), "failed": 0})
 			# Internal record in the source transaction, without emitting further document events.
 			entry.db_insert()
 			frappe.db.after_commit.add(partial(_enqueue, entry.name))
+	if candidates:
+		_reserve(doc, method, candidates)
 
 
 def _enqueue(delivery):
@@ -117,7 +142,7 @@ def _enqueue(delivery):
 
 
 def sweep():
-	for delivery in frappe.get_all(OUTBOX, filters={"failed": 0}, pluck="name"):
+	for delivery in frappe.get_all(OUTBOX, filters={"failed": 0, "consumed": 0}, pluck="name"):
 		_enqueue(delivery)
 
 
@@ -139,12 +164,18 @@ def _one(filters):
 def execute(delivery):
 	"""Consume the locked envelope and its effect in the same worker transaction."""
 	for attempt in range(2):
+		locked = False
 		try:
-			raw = frappe.db.get_value(OUTBOX, {"name": delivery, "failed": 0}, "event_args", for_update=True)
+			raw = frappe.db.get_value(OUTBOX, {"name": delivery, "failed": 0, "consumed": 0}, "event_args", for_update=True)
 			if not raw:
 				return
+			frappe.db.savepoint("event_dispatch")
+			locked = True
 			result = _dispatch(json.loads(raw))
-			frappe.db.delete(OUTBOX, {"name": delivery})
+			if delivery.startswith("repeat-"):
+				recurrence.consume(delivery)
+			else:
+				frappe.db.delete(OUTBOX, {"name": delivery})
 			return result
 		except frappe.QueryDeadlockError:
 			# MariaDB can reject the locking read after a concurrent start (1020).
@@ -152,18 +183,42 @@ def execute(delivery):
 			if attempt:
 				raise
 		except Exception:
-			frappe.db.rollback()
+			if not locked:
+				raise
+			# Keep the envelope lock until the failure is durable. A savepoint
+			# does not discard callbacks scheduled by a partially executed start.
+			frappe.db.rollback(save_point="event_dispatch")
+			frappe.db.before_commit.reset()
+			frappe.db.after_commit.reset()
 			# Do not replay denied or invalid work if permissions later change.
-			frappe.db.set_value(OUTBOX, delivery, "failed", 1)
+			if delivery.startswith("repeat-"):
+				recurrence.consume(delivery, failed=True)
+			else:
+				frappe.db.set_value(OUTBOX, delivery, "failed", 1)
 			frappe.db.commit()
 			raise
 
 
-def _dispatch(event_args):
-	from . import ProcessTrigger, automatic, deadlines, ensure_process_runtimes_registered
+def _eligible_payload(row, source):
+	from . import ProcessTrigger
 	from .triggers import _build_payload
 
-	doctype, name, method, typ, trigger_name, digest, actor = event_args
+	template = (row.payload_template or "").strip()
+	trigger = ProcessTrigger(
+		key=row.key, source_doctype=source.doctype, button_label=row.button_label,
+		payload_builder=lambda src: json.loads(frappe.render_template(template, {"src": src})) if template else {},
+		input_mapping=json.loads(row.input_mapping_json or "{}"),
+	)
+	payload = _build_payload(trigger, source)
+	if not conditions.matches(conditions.parse(row.visibility_when), source.as_dict(), payload):
+		return
+	return payload
+
+
+def _dispatch(event_args):
+	from . import automatic, deadlines, ensure_process_runtimes_registered
+
+	doctype, name, method, typ, trigger_name, digest, actor, *binding = event_args
 	worker = frappe.session.user
 	try:
 		if not actor or actor == "Guest" or not frappe.db.get_value("User", actor, "enabled"):
@@ -173,21 +228,15 @@ def _dispatch(event_args):
 		ensure_process_runtimes_registered()
 		source = frappe.get_doc(doctype, name, for_update=True)
 		source.check_permission("read")
-		parent = frappe.get_doc("Prozess Typ", typ)
+		parent = frappe.get_doc("Prozess Typ", typ, for_update=bool(binding))
 		row = next((t for t in parent.triggers if t.name == trigger_name), None)
 		if not parent.is_active or not row or row.source_doctype != doctype or row.source_event != method:
 			return
 		if rule_digest(row) != digest or not _unique(row):
 			return
 		validate_trigger(row)
-		template = (row.payload_template or "").strip()
-		trigger = ProcessTrigger(
-			key=row.key, source_doctype=doctype, button_label=row.button_label,
-			payload_builder=lambda src: json.loads(frappe.render_template(template, {"src": src})) if template else {},
-			input_mapping=json.loads(row.input_mapping_json or "{}"),
-		)
-		payload = _build_payload(trigger, source)
-		if not conditions.matches(conditions.parse(row.visibility_when), source.as_dict(), payload):
+		payload = _eligible_payload(row, source)
+		if payload is None:
 			return
 		link = {"quelle_doctype": doctype, "quelle_name": name}
 		if row.event_action == "wake":
@@ -195,16 +244,25 @@ def _dispatch(event_args):
 			if target:
 				return deadlines.wake(target, row.wait_step.strip(), payload)
 			return
-		identity = sha256(json.dumps([doctype, row.key.strip(), name]).encode()).hexdigest()
+		previous = None
+		if row.event_cause_key:
+			current = recurrence.tip(source, row)
+			if not current or binding != [current, recurrence.digest(payload)]:
+				return
+			previous = current[0]
+			identity = recurrence.digest("follow_up", typ, previous)
+		else:
+			if binding:
+				return
+			identity = sha256(json.dumps([doctype, row.key.strip(), name]).encode()).hexdigest()
+			if row.event_action == "follow_up":
+				previous = _one({**link, "prozess_typ": row.previous_type.strip(),
+					"status": ["in", ["Abgeschlossen", "Abgeschlossen (Bypass)"]], "docstatus": ["<", 2]})
+				if not previous:
+					return
+				frappe.get_doc(INSTANCE, previous).check_permission("read")
 		if _one({"event_identity": identity}):
 			return
-		previous = None
-		if row.event_action == "follow_up":
-			previous = _one({**link, "prozess_typ": row.previous_type.strip(),
-				"status": ["in", ["Abgeschlossen", "Abgeschlossen (Bypass)"]], "docstatus": ["<", 2]})
-			if not previous:
-				return
-			frappe.get_doc(INSTANCE, previous).check_permission("read")
 		doc = frappe.get_doc({
 			"doctype": INSTANCE, **link, "prozess_typ": typ, "orchestrator_backend": "local",
 			"event_identity": identity, "previous_instance": previous, "payload_json": frappe.as_json(payload),
