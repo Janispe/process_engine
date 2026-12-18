@@ -197,6 +197,21 @@ class TestDeadlines(TestCase):
 			self.assertEqual(str(doc.aufgaben[0].faellig_am), add_days(today(), 2))
 			self.assertTrue(doc.aufgaben[0].todo)
 
+	def test_site_calendar_and_overdue_recovery(self):
+		self.fixture()
+		self.action("reschedule", due=add_days(today(), 1))
+		frappe.db.commit()
+		job = self.job(self.load().aufgaben[0])
+		self.queue.reset_mock()
+		deadlines.sweep()
+		self.assertNotIn(job, [call.args for call in self.queue.call_args_list])
+		self.assertIsNone(deadlines.execute(*job))
+		with patch.object(deadlines, "getdate", side_effect=lambda d=None: getdate(d or add_days(today(), 2))):
+			deadlines.sweep()
+			self.queue.assert_any_call(*job)
+			self.assertTrue(deadlines.execute(*job))
+			self.assertIsNone(deadlines.execute(*job))
+
 	def test_temporal_rejected(self):
 		with self.assertRaisesRegex(frappe.ValidationError, "lokale Backend"):
 			self.fixture(backend="temporal")

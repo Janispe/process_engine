@@ -53,7 +53,7 @@ def validate_definition(version):
 			frappe.throw(_("Wiedervorlagen verwenden ausschließlich den eingebauten Handler."))
 		if step.wait_when:
 			conditions.validate_row(step, "wait_when")
-			_, rules = conditions.parse(step.wait_when)
+			_group, rules = conditions.parse(step.wait_when)
 			if step.task_type != WAIT or not rules or any(
 				r["field"] not in {"payload." + key for key in specs} for r in rules
 			):
@@ -132,7 +132,7 @@ def _due_date(engine, doc, step, row, payload):
 def _inputs(step, payload):
 	if not step.wait_when:
 		return {}
-	_, rules = conditions.parse(step.wait_when)
+	_group, rules = conditions.parse(step.wait_when)
 	return {r["field"]: payload.get(r["field"][8:]) for r in rules}
 
 
