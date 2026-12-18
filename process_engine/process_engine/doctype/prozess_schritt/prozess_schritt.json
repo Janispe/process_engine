@@ -23,10 +23,16 @@
   "konfig_json",
   "standard_verantwortlich_rolle",
   "default_faelligkeit_tage",
+  "deadline_source",
+  "deadline_reference",
+  "wait_when",
   "editor_x",
   "editor_y"
  ],
  "fields": [
+  {"fieldname": "deadline_source", "fieldtype": "Select", "label": "Frist ab", "options": "\npayload\npredecessor"},
+  {"fieldname": "deadline_reference", "fieldtype": "Data", "label": "Datumsfeld oder Vorgängerschlüssel"},
+  {"fieldname": "wait_when", "fieldtype": "Code", "label": "Abschlussbedingung der Wiedervorlage", "options": "JSON"},
   {"fieldname": "automatisch", "fieldtype": "Check", "label": "Automatisch", "default": "0"},
   {
    "fieldname": "reihenfolge",
@@ -62,7 +68,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Task Type",
-   "options": "manual_check\nfile_upload\npython_action\nprint_document\npaperless_export\nemail_draft\ncreate_linked_doc\nderive\nfill_fields",
+   "options": "manual_check\nfile_upload\npython_action\nprint_document\npaperless_export\nemail_draft\ncreate_linked_doc\nderive\nfill_fields\nwait_until",
    "reqd": 1
   },
   {

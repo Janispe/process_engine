@@ -341,6 +341,10 @@ def run_task_action(docname: str, row_name: str, action_key: str, payload_json: 
 				params.update(extra)
 		except (ValueError, TypeError):
 			pass
+	if dispatch_action == "wait":
+		from process_engine.process_engine.processes import deadlines
+
+		return deadlines.change(docname, row_name, action_key, params.get("user_values") or {})
 	params["row_name"] = row_name
 	return engine.dispatch_workflow_action(docname, dispatch_action, payload_json=json.dumps(params))
 

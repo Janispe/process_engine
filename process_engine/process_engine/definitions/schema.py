@@ -31,7 +31,8 @@ TABLES = {
 	TYPE: "triggers validators update_hooks completion_blockers custom_task_handlers",
 	VERSION: "payload_field_specs schritte schritt_io schritt_kanten",
 }
-OBJECTS = {"konfig_json", "sichtbar_wenn", "freigabe_wenn", "visibility_when", "input_mapping_json"}
+DEADLINE_FIELDS = ("deadline_source", "deadline_reference", "wait_when")
+OBJECTS = {"wait_when", "konfig_json", "sichtbar_wenn", "freigabe_wenn", "visibility_when", "input_mapping_json"}
 
 
 def require(valid, message):
@@ -99,6 +100,9 @@ def definition(doc):
 		# Match ProzessVersion._normalize_rows even for locked legacy rows.
 		inline = data["konfig_json"].pop("handler_key", None)
 		data["handler_key"] = data["handler_key"].strip() or (inline or "").strip()
+		for key in DEADLINE_FIELDS:
+			if doc.get(key):
+				data[key] = parse(doc.get(key)) if key == "wait_when" else doc.get(key)
 		if int(doc.get("automatisch") or 0):
 			data["automatisch"] = 1
 	for table in TABLES.get(doc.doctype, "").split():
@@ -113,6 +117,8 @@ def fields(doctype, data):
 	keys = set(FIELDS[doctype].split())
 	tables = set(TABLES.get(doctype, "").split())
 	result = {}
+	if doctype == STEP:
+		keys.update(key for key in DEADLINE_FIELDS if key in data)
 	if doctype == STEP and "automatisch" in data:
 		require(
 			type(data["automatisch"]) is int and data["automatisch"] == 1 and meta.has_field("automatisch"),

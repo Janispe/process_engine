@@ -97,6 +97,27 @@ class TestDefinitions(FrappeTestCase):
 			for dt, key in ((TYPE, typ.name1), (VERSION, version.version_key))
 		]
 
+	def test_wait_round_trip_and_local_change(self):
+		typ, version = self.docs[0]
+		step = version.schritte[1]
+		step.task_type = "wait_until"
+		step.deadline_source = "predecessor"
+		step.deadline_reference = "collect"
+		step.wait_when = '{"all":[{"field":"payload.draft","op":"is_not_empty"}]}'
+		path = self.write(typ.name1, definition(version), True)
+		original = path.read_bytes()
+		import_definitions(APP)
+		path.unlink()
+		export_type(APP, typ.name1, version.version_key)
+		self.assertEqual(original, path.read_bytes())
+		draft = frappe.get_doc(VERSION, version.version_key)
+		draft.schritte[1].default_faelligkeit_tage = 19
+		draft.save()
+		for _ in range(2):
+			self.assertEqual(import_definitions(APP), 0)
+			draft.reload()
+			self.assertEqual(draft.schritte[1].default_faelligkeit_tage, 19)
+
 	def test_round_trip_and_removal(self):
 		original = self.files()
 		self.assertEqual(import_definitions(APP), 4)

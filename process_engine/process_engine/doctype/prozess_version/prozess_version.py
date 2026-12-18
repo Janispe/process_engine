@@ -36,6 +36,9 @@ class ProzessVersion(Document):
 		self._sync_declared_outputs()
 		self._validate_active_uniqueness()
 		self._validate_schritt_io()
+		from process_engine.process_engine.processes import deadlines
+
+		deadlines.validate_definition(self)
 		if any(step.get("automatisch") for step in self.schritte or []):
 			from process_engine.process_engine.processes.automatic import validate_definition
 
@@ -193,6 +196,9 @@ class ProzessVersion(Document):
 					(s.get("mapping_flag") or "").strip(),
 					(s.get("standard_verantwortlich_rolle") or "").strip(),
 					int(s.get("default_faelligkeit_tage") or 0),
+					s.get("deadline_source") or "",
+					s.get("deadline_reference") or "",
+					s.get("wait_when") or "",
 					int(s.get("reihenfolge") or 0),
 					(s.get("konfig_json") or "").strip(),
 					(s.get("sichtbar_wenn") or "").strip(),

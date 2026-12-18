@@ -1,0 +1,297 @@
+"""Local, transactional date-based waits on the instance's pinned definition."""
+
+import json
+from datetime import date, timedelta
+from functools import partial
+
+import frappe
+from frappe import _
+from frappe.utils import getdate
+
+from . import automatic, conditions
+from .task_registry import step_handler_key
+
+WAIT = "wait_until"
+_INTERNAL = object()
+PROTECTED = ("deadline_anchor", "wait_generation", "wait_override", "wait_pending", "wait_state")
+OPEN = ("waiting", "review")
+
+
+def _predecessor(version, step):
+	deps = {step.parent_step_key} if step.parent_step_key else set()
+	if version.schritt_io:
+		producers = {r.target: r.step_key for r in version.schritt_io if r.kind == "payload_output"}
+		for port in version.schritt_io:
+			if port.step_key != step.step_key:
+				continue
+			if port.kind == "step_input":
+				deps.add(port.target)
+			elif port.kind == "payload_input" and port.target in producers:
+				deps.add(producers[port.target])
+	else:
+		deps.update(e.depends_on_step_key for e in version.schritt_kanten if e.step_key == step.step_key)
+	key = step.deadline_reference or (next(iter(deps)) if len(deps) == 1 else None)
+	if key not in deps or key == step.step_key:
+		frappe.throw(_("Eindeutigen Vorgänger für {0} auswählen.").format(step.step_key))
+	return key
+
+
+def validate_definition(version):
+	specs = {f.fieldname: f.fieldtype for f in version.payload_field_specs or []}
+	for step in version.schritte or []:
+		if not (step.deadline_source or step.deadline_reference or step.wait_when or step.task_type == WAIT):
+			continue
+		if version.runtime_doctype != automatic.INSTANCE:
+			frappe.throw(_("Fristen erfordern eine Prozess Instanz."))
+		if step.deadline_source == "payload":
+			if specs.get(step.deadline_reference) != "Date":
+				frappe.throw(_("Deklariertes Datumsfeld für {0} auswählen.").format(step.step_key))
+		elif step.deadline_source == "predecessor":
+			_predecessor(version, step)
+		elif step.deadline_source or step.deadline_reference:
+			frappe.throw(_("Ungültiger Fristbezug."))
+		if step.task_type == WAIT and (step_handler_key(step) or step.automatisch):
+			frappe.throw(_("Wiedervorlagen verwenden ausschließlich den eingebauten Handler."))
+		if step.wait_when:
+			conditions.validate_row(step, "wait_when")
+			_group, rules = conditions.parse(step.wait_when)
+			if step.task_type != WAIT or not rules or any(
+				r["field"] not in {"payload." + key for key in specs} for r in rules
+			):
+				frappe.throw(_("Abschlussbedingung benötigt deklarierte Payload-Felder."))
+
+
+def prepare(engine, doc):
+	if doc.doctype != automatic.INSTANCE or not doc.prozess_version:
+		return
+	version = frappe.get_cached_doc("Prozess Version", doc.prozess_version)
+	if not any(s.task_type == WAIT or s.deadline_source for s in version.schritte):
+		return
+	if engine.is_temporal_backend(doc) and any(s.task_type == WAIT for s in version.schritte):
+		frappe.throw(_("Wiedervorlagen erfordern das lokale Backend."))
+	old = doc.get_doc_before_save()
+	previous = {r.name: r for r in old.aufgaben} if old else {}
+	if not old:
+		seeds = {s["step_key"]: s for s in engine._build_seed_rows_from_version(
+			version.name, doc.get(engine.config.process_type_fieldname)
+		)}
+		if set(seeds) != {r.step_key for r in doc.aufgaben}:
+			frappe.throw(_("Unvollständige Aufgaben."))
+	elif set(previous) != {r.name for r in doc.aufgaben}:
+		frappe.throw(_("Aufgaben dürfen nicht ersetzt werden."))
+	for row in doc.aufgaben:
+		before = previous.get(row.name)
+		source = before or seeds[row.step_key]
+		for field in ("depends_on_json", "parent_step_key", "pflicht"):
+			row.set(field, source.get(field))
+		step = engine.step_definition(doc, row)
+		if not step.deadline_source and row.task_type != WAIT:
+			continue
+		row.todo = before.todo if before else None
+		if doc.flags.wait_write is _INTERNAL and doc.flags.wait_row == row.name:
+			continue
+		for field in PROTECTED:
+			row.set(field, before.get(field) if before else None)
+		row.faellig_am = source.get("faellig_am")
+		if row.task_type == WAIT:
+			for field in ("erfuellt", "erfuellt_am", "erfuellt_von"):
+				row.set(field, before.get(field) if before else None)
+			row.status = before.status if before else "Offen"
+
+
+def _date(value):
+	try:
+		parsed = date.fromisoformat(value)
+		if parsed.isoformat() == value:
+			return parsed
+	except (ValueError, TypeError):
+		pass
+	frappe.throw(_("Datum im Format JJJJ-MM-TT erwartet."))
+
+
+def _due_date(engine, doc, step, row, payload):
+	if not step.deadline_source:
+		return getdate(row.wait_override or row.faellig_am) if row.wait_override or row.faellig_am else None
+	if step.deadline_source == "payload":
+		raw = payload.get(step.deadline_reference)
+		anchor = _date(raw) if raw not in (None, "") else None
+	else:
+		version = frappe.get_cached_doc("Prozess Version", doc.prozess_version)
+		key = _predecessor(version, step)
+		parent = next((r for r in doc.aufgaben if r.step_key == key), None)
+		if (
+			not row.deadline_anchor and parent and parent.erfuellt
+			and doc.status == "In Bearbeitung" and engine._is_task_unlocked(doc, parent)
+		):
+			row.deadline_anchor = getdate()
+		anchor = getdate(row.deadline_anchor) if row.deadline_anchor else None
+	if row.wait_override:
+		return getdate(row.wait_override)
+	return anchor + timedelta(days=step.default_faelligkeit_tage or 0) if anchor else None
+
+
+def _inputs(step, payload):
+	if not step.wait_when:
+		return {}
+	_group, rules = conditions.parse(step.wait_when)
+	# JSON distinguishes true from 1, and an absent key from an explicit null.
+	keys = {rule["field"][8:] for rule in rules}
+	return json.dumps({key: payload[key] for key in keys if key in payload}, sort_keys=True)
+
+
+def sync(engine, doc):
+	if doc.doctype != automatic.INSTANCE or not doc.prozess_version:
+		return
+	old = doc.get_doc_before_save()
+	for row in doc.aufgaben:
+		step = engine.step_definition(doc, row)
+		if not step.deadline_source and row.task_type != WAIT:
+			continue
+		if row.wait_state in ("done", "cancelled"):
+			continue
+		payload = automatic._payload(doc)
+		due = _due_date(engine, doc, step, row, payload)
+		changed = str(row.faellig_am or "") != str(due or "")
+		row.faellig_am = due
+		if row.task_type != WAIT:
+			continue
+		ready = automatic._active(doc) and engine._is_task_unlocked(doc, row)
+		if not ready:
+			if row.wait_state in OPEN:
+				row.wait_generation += 1
+			row.wait_state, row.wait_pending = "blocked", 0
+			continue
+		input_changed = step.wait_when and _inputs(step, payload) != _inputs(step, automatic._payload(old))
+		if changed or row.wait_state not in OPEN or input_changed:
+			row.wait_generation = (row.wait_generation or 0) + 1
+			row.wait_state = "waiting"
+			row.status = "Offen"
+			row.wait_pending = int(bool(step.wait_when))
+
+
+def _due(row):
+	return row.wait_state == "waiting" and (
+		row.wait_pending or (row.faellig_am and getdate(row.faellig_am) <= getdate())
+	)
+
+
+def _enqueue(name, row_name, generation):
+	try:
+		frappe.enqueue("process_engine.process_engine.processes.deadlines.execute",
+			name=name, row_name=row_name, generation=generation)
+	except Exception:
+		frappe.logger().warning("Could not enqueue wait %s", row_name)
+
+
+def enqueue_ready(doc):
+	if doc.doctype == automatic.INSTANCE and automatic._active(doc):
+		for row in doc.aufgaben:
+			if row.task_type == WAIT and _due(row):
+				frappe.db.after_commit.add(partial(_enqueue, doc.name, row.name, row.wait_generation))
+
+
+def sweep():
+	for row in frappe.get_all("Prozess Aufgabe",
+		filters={"parenttype": automatic.INSTANCE, "task_type": WAIT, "wait_state": "waiting"},
+		or_filters={"wait_pending": 1, "faellig_am": ["<=", getdate()]},
+		fields=["parent", "name", "wait_generation"]):
+		_enqueue(row.parent, row.name, row.wait_generation)
+
+
+def _locked(name, row_name):
+	from .engine import ProcessEngine
+
+	doc = automatic._locked(name)
+	row = next((r for r in doc.aufgaben if r.name == row_name), None)
+	if not automatic._active(doc) or not row or row.task_type != WAIT or row.wait_state not in OPEN:
+		return None
+	engine = ProcessEngine.for_instance(doc)
+	if engine.is_temporal_backend(doc) or not engine._is_task_unlocked(doc, row):
+		return None
+	return doc, row, engine.step_definition(doc, row)
+
+
+def _save(doc, row):
+	doc.flags.wait_write = _INTERNAL
+	doc.flags.wait_row = row.name
+	try:
+		doc.save()
+	finally:
+		doc.flags.wait_write = None
+
+
+def change(name, row_name, action, values):
+	locked = _locked(name, row_name)
+	if not locked:
+		frappe.throw(_("Wiedervorlage ist nicht offen."))
+	doc, row, step = locked
+	automatic._authorize(doc, frappe.session.user)
+	if action == "cancel_wait" and values.get("confirm"):
+		row.wait_state = "cancelled"
+		row.faellig_am = row.wait_override = None
+	elif action == "reschedule":
+		row.wait_override = row.faellig_am = _date(values.get("due"))
+		row.wait_state = "waiting"
+		row.status = "Offen"
+	else:
+		frappe.throw(_("Ungültige Aktion."))
+	row.wait_generation += 1
+	row.wait_pending = int(bool(step.wait_when) and action == "reschedule")
+	_save(doc, row)
+	return {"ok": True, "status": doc.status}
+
+
+def _verify_completion(name, row_name, version, generation):
+	"""Recheck the uncommitted record after all save hooks, before successor callbacks."""
+	from .engine import ProcessEngine
+
+	doc = automatic._locked(name)
+	row = next((r for r in doc.aufgaben if r.name == row_name), None)
+	if (
+		not automatic._active(doc) or doc.prozess_version != version or not row
+		or row.wait_generation != generation or row.wait_state != "done"
+		or row.status != "Erledigt" or not row.erfuellt
+	):
+		raise frappe.ValidationError
+	engine = ProcessEngine.for_instance(doc)
+	step = engine.step_definition(doc, row)
+	payload = automatic._payload(doc)
+	due = _due_date(engine, doc, step, row, payload)
+	if not engine._is_task_unlocked(doc, row) or not (
+		conditions.matches(conditions.parse(step.wait_when), {}, payload)
+		if step.wait_when else due and due <= getdate()
+	):
+		frappe.throw(_("Freigabe, Termin oder Bedingung hat sich beim Speichern geändert."))
+
+
+def execute(name, row_name, generation):
+	"""One locked save. The queue worker commits successful checks."""
+	locked = _locked(name, row_name)
+	if not locked:
+		return
+	doc, row, step = locked
+	if row.wait_generation != generation or not _due(row):
+		return
+	worker = frappe.session.user
+	try:
+		frappe.set_user(doc.started_by)
+		automatic._authorize(doc, doc.started_by)
+		row.wait_pending = 0
+		if not step.wait_when or conditions.matches(conditions.parse(step.wait_when), {}, automatic._payload(doc)):
+			row.wait_state = "done"
+			row.status = "Erledigt"
+		elif _due(row):
+			row.wait_state = "review"
+			row.status = "In Arbeit"
+		completing = row.wait_state == "done"
+		version = doc.prozess_version
+		_save(doc, row)
+		if completing:
+			_verify_completion(name, row_name, version, generation)
+		return True
+	except Exception:
+		# Discard ToDo updates and after-commit jobs registered during the save.
+		frappe.db.rollback()
+		raise
+	finally:
+		frappe.set_user(worker)
