@@ -90,10 +90,19 @@ def protect_links(doc):
 
 
 @process_work
-def _reserve(doc, method, row, args):
-	if not frappe.has_permission(INSTANCE, "create") or not _unique(row):
+def _reserve(doc, method, candidates):
+	if not frappe.has_permission(INSTANCE, "create"):
 		return
-	return recurrence.reserve(doc, method, row, args)
+	groups = {}
+	for row, args in candidates:
+		if not _unique(row):
+			continue
+		receipt = recurrence.identify(doc, method, row)
+		if receipt:
+			groups.setdefault(receipt, []).append((row, args))
+	for receipt, rules in groups.items():
+		if recurrence.reserve(doc, receipt, rules):
+			frappe.db.after_commit.add(partial(_enqueue, receipt))
 
 
 def capture(doc, method):
@@ -110,18 +119,19 @@ def capture(doc, method):
 	}, fields=["parent", "name", "button_label", *RULE_FIELDS])
 	if not rows or not frappe.has_permission(doc.doctype, "read", doc=doc, user=actor):
 		return
+	candidates = []
 	for row in rows:
 		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
 			args = [doc.doctype, doc.name, method, row.parent, row.name, rule_digest(row), actor]
 			if row.event_cause_key:
-				delivery = _reserve(doc, method, row, args)
-				if delivery:
-					frappe.db.after_commit.add(partial(_enqueue, delivery))
+				candidates.append((row, args))
 				continue
 			entry = frappe.get_doc({"doctype": OUTBOX, "event_args": json.dumps(args), "failed": 0})
 			# Internal record in the source transaction, without emitting further document events.
 			entry.db_insert()
 			frappe.db.after_commit.add(partial(_enqueue, entry.name))
+	if candidates:
+		_reserve(doc, method, candidates)
 
 
 def _enqueue(delivery):

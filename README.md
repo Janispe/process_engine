@@ -202,7 +202,9 @@ Return a stable nonempty opaque string for a new occurrence or None.
 Use trusted, immutable identifiers. Ordinary saves and persistent states
 must not generate new IDs. Providers only identify the occurrence during
 capture. They must have no side effects or workflow logic. Rules targeting
-the same type and source share an occurrence namespace.
+the same type and source share an occurrence namespace. Within one capture,
+exactly one rule for an occurrence must match. Zero or multiple matches
+consume the occurrence without a start, regardless of rule order.
 
 The source transaction reserves a hash of the occurrence, source and target
 and binds the only completed chain tip. An occurrence during an open step

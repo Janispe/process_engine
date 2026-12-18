@@ -568,6 +568,36 @@ class TestEvents(TestCase):
 		self.signal("hidden", False)
 		self.assertTrue(events.execute(self.signal("fresh")))
 
+	def test_exclusive_rules_share_one_occurrence_in_either_order(self):
+		self.repeat()
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].visibility_when = '{"all":[{"field":"doc.content","op":"==","value":"Sample"}]}'
+		typ.append("triggers", {"key": self.key + "_other", "source_doctype": "Note",
+			"source_event": "on_update", "event_action": "follow_up", "previous_type": self.key,
+			"button_label": "Review", "event_cause_key": self.key,
+			"visibility_when": '{"all":[{"field":"doc.content","op":"!=","value":"Sample"}]}'})
+		typ.save()
+		reserve = events._reserve
+		for reverse in (False, True):
+			def ordered(doc, method, candidates):
+				reserve(doc, method, sorted(candidates, key=lambda pair: pair[0].key, reverse=reverse))
+
+			with patch.object(events, "_reserve", ordered):
+				pending = self.signal(f"exclusive-{reverse}")
+			self.close_instance(events.execute(pending))
+
+	def test_known_cause_skips_current_predecessor_permissions(self):
+		self.repeat()
+		self.close_instance(events.execute(self.signal("known")))
+		cls = type(automatic._locked(self.root))
+		with patch.object(cls, "check_permission", side_effect=frappe.PermissionError):
+			with patch.object(events, "_eligible_payload") as payload:
+				self.signal("known", False)
+				payload.assert_not_called()
+			self.cause = "new"
+			with self.assertRaises(frappe.PermissionError):
+				events.capture(self.source, "on_update")
+
 	def test_independent_sources_reserve_concurrently(self):
 		self.repeat()
 		second = self.insert({"doctype": "Note", "title": self.key + "_second", "content": "Sample"})

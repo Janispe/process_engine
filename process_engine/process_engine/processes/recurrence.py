@@ -52,15 +52,28 @@ def tip(source, row):
 		return [current, digest(node.modified, node.status, node.docstatus, source.creation, source.docstatus)]
 
 
-def reserve(source, method, row, args):
+def identify(source, method, row):
+	cause = provider(row)(source, method)
+	if isinstance(cause, str) and cause.strip():
+		return "repeat-" + digest(source.doctype, source.name, row.parent, cause)
+
+
+def reserve(source, receipt, rules):
 	from .events import OUTBOX, _eligible_payload
 
-	cause = provider(row)(source, method)
-	if not isinstance(cause, str) or not cause.strip():
+	# A replay needs neither a mapping evaluation nor access to a newer tip.
+	# This snapshot read is only a shortcut. The insert below arbitrates races.
+	if frappe.db.get_value(OUTBOX, receipt, "name"):
 		return
-	receipt = "repeat-" + digest(source.doctype, source.name, row.parent, cause)
-	payload = _eligible_payload(row, source)
-	previous = tip(source, row) if payload is not None else None
+	matches = []
+	for row, args in rules:
+		payload = _eligible_payload(row, source)
+		if payload is not None:
+			matches.append((row, args, payload))
+	previous = None
+	if len(matches) == 1:
+		row, args, payload = matches[0]
+		previous = tip(source, row)
 	# Insert first: locking a missing primary key creates conflicting gap locks.
 	# Hash-autoname db_insert would retry a duplicate with a different name.
 	marker = uuid4().hex
