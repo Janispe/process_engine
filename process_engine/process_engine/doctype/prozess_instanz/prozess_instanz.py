@@ -334,7 +334,7 @@ def run_task_action(docname: str, row_name: str, action_key: str, payload_json: 
 		frappe.throw(_("Aktion '{0}' hat kein Dispatch-Ziel.").format(action_key))
 
 	params = dict(descriptor.get("_params") or {})
-	if payload_json:
+	if payload_json and dispatch_action != "set_task_status":
 		try:
 			extra = json.loads(payload_json)
 			if isinstance(extra, dict):

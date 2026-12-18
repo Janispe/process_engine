@@ -6,14 +6,16 @@ from uuid import uuid4
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
-from ...processes import automatic
+from frappe.utils import add_days, today
+
+from ...processes import automatic, deadlines
 from ...processes.engine import ProcessEngine
 from ..prozess_version.prozess_version import activate_version
 from .prozess_instanz import run_task_action
 
 
 class TestManualTodo(FrappeTestCase):
-	def fixture(self, parallel=False):
+	def fixture(self, parallel=False, wait=False):
 		key = "manual_" + uuid4().hex[:12]
 		labels = ("Review text", "Review images") if parallel else ("Pick material", "Dispatch")
 		kind = frappe.get_doc({
@@ -30,11 +32,19 @@ class TestManualTodo(FrappeTestCase):
 			"schritt_io": [] if parallel else [
 				{"step_key": "second", "kind": "step_input", "target": "first"}
 			],
-		}).insert()
+		})
+		if wait:
+			version.append("payload_field_specs", {"fieldname": "due", "fieldtype": "Date", "label": "Due"})
+			version.append("schritte", {
+				"step_key": "reminder", "titel": "Reminder", "task_type": "wait_until",
+				"deadline_source": "payload", "deadline_reference": "due", "default_faelligkeit_tage": 0,
+			})
+		version.insert()
 		activate_version(version.name)
 		doc = frappe.get_doc({
 			"doctype": automatic.INSTANCE, "prozess_typ": kind.name,
 			"prozess_version": version.name, "orchestrator_backend": "local",
+			"payload_json": frappe.as_json({"due": str(add_days(today(), 3))} if wait else {}),
 		}).insert()
 		for row in doc.aufgaben:
 			row.verantwortlich = "Administrator"
@@ -82,3 +92,66 @@ class TestManualTodo(FrappeTestCase):
 		doc.save()
 		self.check_state(doc, first.todo, False)
 		self.assertEqual(frappe.db.count("ToDo", {"reference_type": doc.doctype, "reference_name": doc.name}), 2)
+
+	def test_swapped_duplicate_and_foreign_todos(self):
+		doc = self.fixture(parallel=True)
+		first, second = doc.aufgaben
+		first.todo, second.todo = second.todo, first.todo
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+		doc.reload()
+		doc.aufgaben[0].todo = doc.aufgaben[1].todo
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+		doc.reload()
+		foreign = self.fixture(parallel=True).aufgaben[0].todo
+		frappe.db.set_value(first.doctype, first.name, "todo", foreign)
+		with self.assertRaises(frappe.ValidationError):
+			run_task_action(doc.name, first.name, "set_done")
+		self.assertEqual(frappe.get_doc("ToDo", foreign).status, "Open")
+
+	def test_conflict_rolls_back_only_action(self):
+		doc = self.fixture(parallel=True)
+		first, second = doc.aufgaben
+		frappe.db.set_value("ToDo", second.todo, "status", "Closed")
+		sync = ProcessEngine._sync_todo_from_row
+
+		def conflict(engine, instance, row):
+			sync(engine, instance, row)
+			if row.name == first.name:
+				frappe.db.set_value("ToDo", row.todo, "status", "Open")
+
+		with patch.object(ProcessEngine, "_sync_todo_from_row", conflict):
+			with self.assertRaises(frappe.ValidationError):
+				run_task_action(doc.name, first.name, "set_done")
+		self.check_state(doc, first.todo, False)
+		self.assertEqual(doc.aufgaben[1].erfuellt, 0)
+		self.assertEqual(frappe.get_doc("ToDo", second.todo).status, "Closed")
+
+	def test_guest_cannot_complete(self):
+		doc = self.fixture()
+		first = doc.aufgaben[0]
+		user = frappe.session.user
+		try:
+			frappe.set_user("Guest")
+			with self.assertRaises(frappe.PermissionError):
+				run_task_action(doc.name, first.name, "set_done")
+		finally:
+			frappe.set_user(user)
+		self.check_state(doc, first.todo, False)
+
+	@patch.object(deadlines, "_enqueue")
+	def test_parallel_wait_is_unchanged(self, enqueue):
+		doc = self.fixture(parallel=True, wait=True)
+
+		def snapshot():
+			doc.reload()
+			row = next(r for r in doc.aufgaben if r.step_key == "reminder")
+			return (row.wait_state, row.wait_generation, row.faellig_am, row.todo,
+				frappe.get_doc("ToDo", row.todo).status)
+
+		before = snapshot()
+		self.assertEqual(before[0], "waiting")
+		for action in ("set_done", "reopen"):
+			run_task_action(doc.name, doc.aufgaben[0].name, action)
+			self.assertEqual(snapshot(), before)

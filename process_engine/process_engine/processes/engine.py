@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
+from uuid import uuid4
 from dataclasses import dataclass, field
 import json
 from typing import Callable, Any
@@ -44,6 +46,8 @@ STATUS_ABGESCHLOSSEN = "Abgeschlossen"
 STATUS_ABGESCHLOSSEN_BYPASS = "Abgeschlossen (Bypass)"
 STATUS_IN_BEARBEITUNG = "In Bearbeitung"
 STATUS_ABSCHLUSSPRUEFUNG = "Abschlusspruefung"
+
+_manual_action_row = ContextVar("manual_action_row", default=None)
 
 TODO_STATUS_ERLEDIGT = "Erledigt"
 TODO_STATUS_OFFEN = "Offen"
@@ -661,8 +665,11 @@ class ProcessEngine:
 				target_status != TODO_STATUS_OFFEN and not self._is_task_unlocked(doc, row)
 			):
 				frappe.throw(_("Aufgabe ist noch nicht freigegeben."))
-			row.status = target_status
-			doc.save(ignore_permissions=True)
+			if row.task_type == TASK_TYPE_MANUAL_CHECK and target_status in {TODO_STATUS_OFFEN, TODO_STATUS_ERLEDIGT}:
+				self._save_manual_status(doc, row, target_status)
+			else:
+				row.status = target_status
+				doc.save(ignore_permissions=True)
 			res = {"status": target_status}
 		elif action == ACTION_EXPORT_FILE_TASK:
 			self._require_task_unlocked(doc, row, action)
@@ -703,6 +710,34 @@ class ProcessEngine:
 		else:
 			frappe.throw(f"Unbekannte Task-Aktion: {action}")
 		return res
+
+	def _save_manual_status(self, doc, row, target):
+		if doc.docstatus or doc.status in {STATUS_ABGESCHLOSSEN, STATUS_ABGESCHLOSSEN_BYPASS}:
+			frappe.throw(_("Prozess ist gesperrt."))
+		if row.status == target:
+			frappe.throw(_("Aufgabenstatus hat sich bereits geändert."))
+		name, todo = row.name, row.todo
+		done = target == TODO_STATUS_ERLEDIGT
+		point = "manual_" + uuid4().hex
+		frappe.db.savepoint(point)
+		try:
+			row.status = target
+			token = _manual_action_row.set(row)
+			try:
+				doc.save(ignore_permissions=True)
+			finally:
+				_manual_action_row.reset(token)
+			doc.reload()
+			saved = self.get_task_row(doc, name)
+			if saved.status != target or bool(saved.erfuellt) != done or (todo and saved.todo != todo):
+				frappe.throw(_("Aufgabenstatus konnte nicht gespeichert werden."))
+			if saved.todo:
+				linked = self._linked_todo(doc, saved)
+				if linked.status != ("Closed" if done else "Open"):
+					frappe.throw(_("ToDo-Status konnte nicht gespeichert werden."))
+		except Exception:
+			frappe.db.rollback(save_point=point)
+			raise
 
 	def _persist_status_action(self, doc: Document, *, target_status: str, action: str, payload: dict[str, Any], actor: str) -> None:
 		doc.flags.from_temporal_activity = True
@@ -837,28 +872,42 @@ class ProcessEngine:
 				if row.name not in current or current[row.name] != row.step_key:
 					frappe.throw(_("Die Schrittzuordnung einer gespeicherten Aufgabe darf nicht geändert werden."))
 
+	@staticmethod
+	def _linked_todo(doc, row):
+		todo = frappe.get_doc("ToDo", row.todo, for_update=True)
+		if todo.reference_type != doc.doctype or todo.reference_name != doc.name:
+			frappe.throw(_("ToDo gehört nicht zu dieser Instanz."))
+		return todo
+
 	def _read_todo_statuses(self, doc: Document) -> None:
-		for row in doc.get(self.config.task_fieldname) or []:
+		before = doc.get_doc_before_save()
+		field = self.config.task_fieldname
+		previous = {r.name: r.todo for r in before.get(field) or []} if before else {}
+		seen = set()
+		for row in doc.get(field) or []:
+			if (row.todo or None) != (previous.get(row.name) or None) or (row.todo and row.todo in seen):
+				frappe.throw(_("ToDo-Zuordnung darf nicht geändert oder geteilt werden."))
+			if not row.todo:
+				continue
+			seen.add(row.todo)
 			if row.task_type == deadlines.WAIT or automatic.enabled(self, doc, row):
 				continue
-			todo_name = (row.todo or "").strip()
-			if todo_name and self._is_task_unlocked(doc, row):
-				todo_status = frappe.db.get_value("ToDo", todo_name, "status")
-				if todo_status == "Closed" and row.status != TODO_STATUS_ERLEDIGT:
-					row.status = TODO_STATUS_ERLEDIGT
-				elif todo_status in {"Open", "Cancelled", None} and row.status == TODO_STATUS_ERLEDIGT:
-					row.status = TODO_STATUS_OFFEN
+			todo = self._linked_todo(doc, row)
+			if row is _manual_action_row.get() or not self._is_task_unlocked(doc, row):
+				continue
+			if todo.status == "Closed":
+				row.status = TODO_STATUS_ERLEDIGT
+			elif todo.status in {"Open", "Cancelled", None} and row.status == TODO_STATUS_ERLEDIGT:
+				row.status = TODO_STATUS_OFFEN
 
 	def _sync_todo_from_row(self, doc: Document, row) -> None:
 		if not doc.name or automatic.enabled(self, doc, row):
 			return
 		todo_name = (row.todo or "").strip()
-		todo_doc = frappe.get_doc("ToDo", todo_name) if todo_name and frappe.db.exists("ToDo", todo_name) else None
+		todo_doc = self._linked_todo(doc, row) if todo_name else None
 		is_wait = row.task_type == deadlines.WAIT
 		step = self.step_definition(doc, row)
 		managed = is_wait or bool(step and step.get("deadline_source"))
-		if managed and todo_doc and (todo_doc.reference_type != doc.doctype or todo_doc.reference_name != doc.name):
-			frappe.throw(_("ToDo gehört nicht zu dieser Instanz."))
 		if is_wait and row.wait_state in ("cancelled", "blocked", "done"):
 			if todo_doc:
 				target = "Closed" if row.wait_state == "done" else "Cancelled"
