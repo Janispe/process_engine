@@ -34,6 +34,8 @@
   "section_quelle",
   "quelle_doctype",
   "quelle_name",
+  "event_identity",
+  "previous_instance",
   "section_aufgaben",
   "aufgaben",
   "task_actions_html",
@@ -78,6 +80,8 @@
 
   {"fieldname": "section_quelle", "fieldtype": "Section Break", "label": "Quelle", "collapsible": 1},
   {"fieldname": "quelle_doctype", "fieldtype": "Data", "label": "Quelle Doctype", "read_only": 1},
+  {"fieldname": "event_identity", "fieldtype": "Data", "label": "Ereignisschlüssel", "read_only": 1, "unique": 1, "no_copy": 1, "hidden": 1},
+  {"fieldname": "previous_instance", "fieldtype": "Link", "options": "Prozess Instanz", "label": "Vorgänger", "read_only": 1, "no_copy": 1},
   {"fieldname": "quelle_name", "fieldtype": "Data", "label": "Quelle Name", "read_only": 1},
 
   {"fieldname": "section_aufgaben", "fieldtype": "Section Break", "label": "Aufgaben"},

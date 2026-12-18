@@ -8,6 +8,10 @@
  "field_order": [
   "key",
   "source_doctype",
+  "source_event",
+  "event_action",
+  "wait_step",
+  "previous_type",
   "button_label",
   "button_group",
   "payload_template",
@@ -31,6 +35,31 @@
    "label": "Quell-Doctype",
    "options": "DocType",
    "reqd": 1
+  },
+  {
+   "fieldname": "source_event",
+   "fieldtype": "Select",
+   "label": "Ereignis (leer für Desk)",
+   "options": "\nafter_insert\non_update\non_submit\non_cancel\non_update_after_submit"
+  },
+  {
+   "fieldname": "event_action",
+   "fieldtype": "Select",
+   "label": "Ereignisaktion",
+   "options": "\nstart\nwake\nfollow_up",
+   "depends_on": "source_event"
+  },
+  {
+   "fieldname": "wait_step",
+   "fieldtype": "Data",
+   "label": "Warteschritt (Key)",
+   "depends_on": "eval:doc.event_action=='wake'"
+  },
+  {
+   "fieldname": "previous_type",
+   "fieldtype": "Data",
+   "label": "Vorgängertyp (Key)",
+   "depends_on": "eval:doc.event_action=='follow_up'"
   },
   {
    "fieldname": "button_label",

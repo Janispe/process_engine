@@ -1,0 +1,216 @@
+"""Local document events. Only identifiers cross the commit and queue boundaries."""
+
+import json
+from contextvars import ContextVar
+from functools import partial, wraps
+from hashlib import sha256
+
+import frappe
+from frappe import _
+
+from . import conditions
+
+_PROCESS = ContextVar("process_work", default=False)
+_INSERT = object()
+INSTANCE = "Prozess Instanz"
+OUTBOX = "Prozess Ereignis"
+TRIGGER = "Prozess Trigger Definition"
+RULE_FIELDS = (
+	"key", "source_doctype", "source_event", "event_action", "wait_step", "previous_type",
+	"payload_template", "input_mapping_json", "visibility_when",
+)
+JOB = "process_engine.process_engine.processes.events.execute"
+
+
+def process_work(fn):
+	"""Re-enter at each worker entry point, including automatic and deadline jobs."""
+	@wraps(fn)
+	def guarded(*args, **kwargs):
+		token = _PROCESS.set(True)
+		try:
+			return fn(*args, **kwargs)
+		finally:
+			_PROCESS.reset(token)
+
+	return guarded
+
+
+def rule_digest(row):
+	# A parent save also touches unrelated child timestamps.
+	values = [row.get(field) or "" for field in RULE_FIELDS]
+	return sha256(json.dumps(values).encode()).hexdigest()
+
+
+def reserved_pairs(exclude_type=None, *, exclude_row=None):
+	from .engine import _PROCESS_RUNTIMES
+
+	def pair(row):
+		return (row.source_doctype or "").strip(), (row.key or "").strip()
+
+	taken = {pair(row) for config in _PROCESS_RUNTIMES.values() for row in config.triggers or ()}
+	active = frappe.get_all("Prozess Typ", filters={"is_active": 1}, pluck="name")
+	others = [name for name in active if name != exclude_type]
+	if others:
+		rows = frappe.get_all(TRIGGER, filters={
+			"parenttype": "Prozess Typ", "parentfield": "triggers", "parent": ["in", others],
+		}, fields=["name", "source_doctype", "key"])
+		taken.update(pair(row) for row in rows if row.name != exclude_row)
+	return taken
+
+
+def validate_trigger(row):
+	action = row.event_action
+	if not row.source_event and not (action or row.wait_step or row.previous_type):
+		return
+	if (
+		not row.source_event or action not in ("start", "wake", "follow_up")
+		or bool((row.wait_step or "").strip()) != (action == "wake")
+		or bool((row.previous_type or "").strip()) != (action == "follow_up")
+	):
+		frappe.throw(_("Ereignis, Aktion und Ziel für Trigger {0} prüfen.").format(row.key))
+	if row.input_mapping_json:
+		mapping = frappe.parse_json(row.input_mapping_json)
+		if not isinstance(mapping, dict) or not all(isinstance(v, dict) for v in mapping.values()):
+			frappe.throw(_("Ungültiges Ereignis-Mapping."))
+
+
+def protect_links(doc):
+	old = doc.get_doc_before_save()
+	if not old and doc.flags.event_insert is _INSERT:
+		return
+	for key in ("event_identity", "previous_instance"):
+		doc.set(key, old.get(key) if old else None)
+	if old and old.event_identity:
+		for key in ("quelle_doctype", "quelle_name", "prozess_typ"):
+			if doc.get(key) != old.get(key):
+				frappe.throw(_("Die Ereignisquelle und der Prozesstyp sind unveränderlich."))
+
+
+def capture(doc, method):
+	actor = frappe.session.user
+	if (
+		_PROCESS.get() or not actor or actor == "Guest" or not doc.name
+		or frappe.flags.in_install or frappe.flags.in_migrate or frappe.flags.in_patch
+		or not frappe.db.exists("DocType", TRIGGER, cache=True)
+	):
+		return
+	rows = frappe.get_all(TRIGGER, filters={
+		"parenttype": "Prozess Typ", "parentfield": "triggers",
+		"source_doctype": doc.doctype, "source_event": method,
+	}, fields=["parent", "name", *RULE_FIELDS])
+	if not rows or not frappe.has_permission(doc.doctype, "read", doc=doc, user=actor):
+		return
+	for row in rows:
+		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
+			args = [doc.doctype, doc.name, method, row.parent, row.name, rule_digest(row), actor]
+			entry = frappe.get_doc({"doctype": OUTBOX, "event_args": json.dumps(args), "failed": 0})
+			# Internal record in the source transaction, without emitting further document events.
+			entry.db_insert()
+			frappe.db.after_commit.add(partial(_enqueue, entry.name))
+
+
+def _enqueue(delivery):
+	try:
+		frappe.enqueue(JOB, delivery=delivery)
+	except Exception:
+		frappe.logger().warning("Could not enqueue process event %s; pending retry", delivery)
+
+
+def sweep():
+	for delivery in frappe.get_all(OUTBOX, filters={"failed": 0}, pluck="name"):
+		_enqueue(delivery)
+
+
+def _unique(row):
+	candidates = frappe.get_all(TRIGGER, filters={
+		"parenttype": "Prozess Typ", "parentfield": "triggers", "source_doctype": row.source_doctype,
+	}, fields=["parent", "key", "name"])
+	return [item.name for item in candidates if item.key.strip() == row.key.strip()
+		and frappe.db.get_value("Prozess Typ", item.parent, "is_active")] == [row.name]
+
+
+def _one(filters):
+	# A locking read sees the latest committed matches even under repeatable read.
+	rows = frappe.db.get_values(INSTANCE, filters, "name", for_update=True)
+	return rows[0][0] if len(rows) == 1 else None
+
+
+@process_work
+def execute(delivery):
+	"""Consume the locked envelope and its effect in the same worker transaction."""
+	for attempt in range(2):
+		try:
+			raw = frappe.db.get_value(OUTBOX, {"name": delivery, "failed": 0}, "event_args", for_update=True)
+			if not raw:
+				return
+			result = _dispatch(json.loads(raw))
+			frappe.db.delete(OUTBOX, {"name": delivery})
+			return result
+		except frappe.QueryDeadlockError:
+			# MariaDB can reject the locking read after a concurrent start (1020).
+			frappe.db.rollback()
+			if attempt:
+				raise
+		except Exception:
+			frappe.db.rollback()
+			# Do not replay denied or invalid work if permissions later change.
+			frappe.db.set_value(OUTBOX, delivery, "failed", 1)
+			frappe.db.commit()
+			raise
+
+
+def _dispatch(event_args):
+	from . import ProcessTrigger, automatic, deadlines, ensure_process_runtimes_registered
+	from .triggers import _build_payload
+
+	doctype, name, method, typ, trigger_name, digest, actor = event_args
+	worker = frappe.session.user
+	try:
+		if not actor or actor == "Guest" or not frappe.db.get_value("User", actor, "enabled"):
+			raise frappe.PermissionError
+		frappe.set_user(actor)
+		frappe.clear_cache(user=actor)
+		ensure_process_runtimes_registered()
+		source = frappe.get_doc(doctype, name, for_update=True)
+		source.check_permission("read")
+		parent = frappe.get_doc("Prozess Typ", typ)
+		row = next((t for t in parent.triggers if t.name == trigger_name), None)
+		if not parent.is_active or not row or row.source_doctype != doctype or row.source_event != method:
+			return
+		if rule_digest(row) != digest or not _unique(row):
+			return
+		validate_trigger(row)
+		template = (row.payload_template or "").strip()
+		trigger = ProcessTrigger(
+			key=row.key, source_doctype=doctype, button_label=row.button_label,
+			payload_builder=lambda src: json.loads(frappe.render_template(template, {"src": src})) if template else {},
+			input_mapping=json.loads(row.input_mapping_json or "{}"),
+		)
+		payload = _build_payload(trigger, source)
+		if not conditions.matches(conditions.parse(row.visibility_when), source.as_dict(), payload):
+			return
+		link = {"quelle_doctype": doctype, "quelle_name": name}
+		if row.event_action == "wake":
+			target = _one({**link, "prozess_typ": typ, "status": "In Bearbeitung", "docstatus": 0})
+			if target:
+				return deadlines.wake(target, row.wait_step.strip(), payload)
+			return
+		identity = sha256(json.dumps([doctype, row.key.strip(), name]).encode()).hexdigest()
+		if _one({"event_identity": identity}):
+			return
+		previous = None
+		if row.event_action == "follow_up":
+			previous = _one({**link, "prozess_typ": row.previous_type.strip(),
+				"status": ["in", ["Abgeschlossen", "Abgeschlossen (Bypass)"]], "docstatus": ["<", 2]})
+			if not previous:
+				return
+			frappe.get_doc(INSTANCE, previous).check_permission("read")
+		doc = frappe.get_doc({
+			"doctype": INSTANCE, **link, "prozess_typ": typ, "orchestrator_backend": "local",
+			"event_identity": identity, "previous_instance": previous, "payload_json": frappe.as_json(payload),
+		})
+		doc.flags.event_insert = _INSERT
+		doc.insert()
+		return automatic.start(doc.name).name
+	finally:
+		frappe.set_user(worker)

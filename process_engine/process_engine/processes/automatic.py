@@ -11,6 +11,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_to_date, get_datetime, getdate, now_datetime
 
+from . import events
 from .task_registry import PythonActionTaskHandler, extract_task_config, step_handler_key
 
 INSTANCE = "Prozess Instanz"
@@ -443,6 +444,7 @@ def _calculate(handler, values, config, actor):
 		db.sql, db.commit = sql, commit
 
 
+@events.process_work
 def execute(name, row_name):
 	"""Background job only. Transactions never span the calculation."""
 	worker = frappe.session.user

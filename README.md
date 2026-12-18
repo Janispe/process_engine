@@ -139,3 +139,37 @@ Checks run after commit under the starter's current write permission.
 The five-minute scheduler recovers missed checks. A ToDo status change
 cannot complete a wait. Use the instance actions with write permission to
 reschedule or cancel it.
+
+### Document events
+
+On a process type, leave a trigger's `source_event` empty for a Desk button.
+Otherwise select `after_insert`, `on_update`, `on_submit`, `on_cancel` or
+`on_update_after_submit`. Frappe also calls `on_update` during insertion.
+Use a stable key unique within the source DocType. The label remains required.
+The worker reads the current committed document under the initiating user,
+applies the template and input mapping, then evaluates `visibility_when`.
+Only System Managers may add, change or remove automatic rules, toggle
+their process type or activate a version of that type. Desk buttons remain
+editable with normal type permissions. Review the destination audience before
+copying source data into a process. The event requires source read access and the usual local instance permissions.
+
+* `start` starts once per trigger key, source DocType and document name.
+  Closing the instance does not release the key.
+* `wake` selects the single active instance of this type for the source.
+  Set `wait_step` to an unlocked, open `wait_until` step key. The event
+  replaces the timer. If `wait_when` is set, the merged payload must satisfy
+  it. A failed check leaves the payload unchanged.
+* `follow_up` starts a new instance once, linking the only completed instance
+  of `previous_type` for this source. The worker needs read access to it.
+
+Missing or ambiguous matches do nothing. Local process actions and worker
+jobs suppress event capture during their own writes. Events are queued
+after commit. Queue delivery requires a running worker.
+
+Each trigger delivery is stored in the internal Prozess Ereignis outbox in
+the source transaction. Every five minutes the scheduler retries pending
+deliveries, including those missed during a queue outage. Workers lock and
+consume the entry in the same transaction as the process change. Replaying a
+consumed ID has no effect. Worker failures are marked for investigation and
+excluded from the sweep. A signal preserves condition inputs of other open
+waits until their inputs change again, including checks queued before the signal.

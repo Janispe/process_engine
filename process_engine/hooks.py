@@ -56,5 +56,12 @@ doctype_js = {
 process_engine_runtimes = []
 
 scheduler_events = {
-	"cron": {"*/5 * * * *": ["process_engine.process_engine.processes.automatic.sweep", "process_engine.process_engine.processes.deadlines.sweep"]},
+	"cron": {"*/5 * * * *": ["process_engine.process_engine.processes.automatic.sweep", "process_engine.process_engine.processes.deadlines.sweep", "process_engine.process_engine.processes.events.sweep"]},
+}
+
+doc_events = {
+	"*": {
+		event: "process_engine.process_engine.processes.events.capture"
+		for event in ("after_insert", "on_update", "on_submit", "on_cancel", "on_update_after_submit")
+	}
 }
