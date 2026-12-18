@@ -41,7 +41,7 @@ def rule_digest(row):
 	return sha256(json.dumps(values).encode()).hexdigest()
 
 
-def reserved_pairs(exclude_type=None):
+def reserved_pairs(exclude_type=None, *, exclude_row=None):
 	from .engine import _PROCESS_RUNTIMES
 
 	def pair(row):
@@ -53,8 +53,8 @@ def reserved_pairs(exclude_type=None):
 	if others:
 		rows = frappe.get_all(TRIGGER, filters={
 			"parenttype": "Prozess Typ", "parentfield": "triggers", "parent": ["in", others],
-		}, fields=["source_doctype", "key"])
-		taken.update(pair(row) for row in rows)
+		}, fields=["name", "source_doctype", "key"])
+		taken.update(pair(row) for row in rows if row.name != exclude_row)
 	return taken
 
 

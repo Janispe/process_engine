@@ -397,3 +397,18 @@ class TestEvents(TestCase):
 		frappe.db.commit()
 		frappe.set_user("Administrator")
 		self.assertTrue(events.execute(self.start))
+
+	def test_direct_button_save_cannot_shadow_sibling_event(self):
+		self.fixture()
+		editor, _ = self.make_editor()
+		frappe.set_user(editor)
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		button = typ.triggers[1]
+		original = button.key
+		button.key = typ.triggers[0].key
+		with self.assertRaisesRegex(frappe.ValidationError, "Trigger-Schlüssel"):
+			button.save()
+		frappe.db.commit()
+		self.assertEqual(frappe.db.get_value(events.TRIGGER, button.name, "key"), original)
+		frappe.set_user("Administrator")
+		self.assertTrue(events.execute(self.start))

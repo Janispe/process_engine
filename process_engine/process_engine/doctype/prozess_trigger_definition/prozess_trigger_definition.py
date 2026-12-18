@@ -12,7 +12,7 @@ class ProzessTriggerDefinition(Document):
 			frappe.only_for("System Manager")
 
 		if self.parent and frappe.db.get_value("Prozess Typ", self.parent, "is_active"):
-			if (self.source_doctype.strip(), self.key.strip()) in reserved_pairs(self.parent):
+			if (self.source_doctype.strip(), self.key.strip()) in reserved_pairs(exclude_row=self.name):
 				frappe.throw(frappe._("Trigger-Schlüssel bereits vergeben."))
 
 	def on_trash(self):
