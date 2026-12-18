@@ -2,12 +2,13 @@
 
 import json
 import re
+from datetime import date, datetime
 from hashlib import sha256
 
 import frappe
 from frappe import _
 
-from . import automatic, conditions, triggers
+from . import automatic, conditions, engine, events, triggers
 from .engine import ProcessEngine, get_runtime_config_for_typ
 from .path_resolver import validate_path
 
@@ -83,6 +84,35 @@ def input_fields(version):
 	return {f.fieldname: f for f in version.payload_field_specs if not f.auto_output and f.fieldname not in outputs}
 
 
+def _normalize(field, value):
+	"""Desk text controls submit strings, but conditions and jobs use typed JSON."""
+	kind = field.fieldtype
+	try:
+		if isinstance(value, str):
+			if kind == "Int":
+				value = int(value)
+			elif kind in ("Currency", "Float"):
+				value = float(value)
+			elif kind == "Check":
+				_require(value in ("0", "1", "true", "false"))
+				value = int(value in ("1", "true"))
+		if kind in automatic.TYPES:
+			automatic._check_types({field.fieldname: value}, {field.fieldname: kind})
+		elif kind == "Date":
+			value = date.fromisoformat(str(value)).isoformat()
+		elif kind == "Datetime":
+			value = datetime.fromisoformat(str(value)).isoformat(sep=" ")
+		elif kind == "Select":
+			_require(isinstance(value, str) and value in (field.options or "").splitlines())
+		elif kind == "Link":
+			_require(isinstance(value, str) and value and frappe.has_permission(field.options, "read", doc=value))
+		else:
+			raise frappe.PermissionError
+	except (ValueError, OverflowError):
+		raise frappe.PermissionError from None
+	return value
+
+
 def _inputs(row, source, version):
 	mapping = validate_rule(row)
 	fields = input_fields(version)
@@ -92,9 +122,7 @@ def _inputs(row, source, version):
 			continue
 		_require(key in fields)
 		value = _read(source, spec["path"]) if spec["kind"] == "path" else spec["value"]
-		if fields[key].fieldtype == "Link" and value:
-			_require(isinstance(value, str) and frappe.has_permission(fields[key].options, "read", doc=value))
-		payload[key] = value
+		payload[key] = _normalize(fields[key], value)
 	condition = conditions.parse(row.visibility_when)
 	values = {}
 	for rule in condition[1]:
@@ -127,7 +155,8 @@ def _context(trigger, source, lock=False):
 
 
 def _can_start():
-	return (frappe.has_permission(INSTANCE, "create") and frappe.has_permission(INSTANCE, "write")
+	return (engine.get_default_backend_for_doctype(INSTANCE) != engine.BACKEND_TEMPORAL
+		and frappe.has_permission(INSTANCE, "create") and frappe.has_permission(INSTANCE, "write")
 		and not frappe.db.exists("Has Role", {
 			"parenttype": "User", "parent": frappe.session.user, "role": "KI-Agent",
 		}))
@@ -167,6 +196,7 @@ def _matches(binding, mode):
 	return choices, ambiguous
 
 
+@events.process_work
 def _start(binding, version, payload, identity):
 	_require(_can_start())
 	doc = frappe.get_doc({

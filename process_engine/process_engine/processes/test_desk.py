@@ -229,3 +229,35 @@ class TestDesk(TestCase):
 		with patch.object(type(frappe.get_doc("Prozess Typ", self.key)), "has_permission", return_value=False):
 			with self.assertRaises(frappe.PermissionError):
 				desk._read(doc, "prozess_typ.name")
+
+	def test_temporal_never_inserts(self):
+		args = self.button(desk.NEW)
+		with patch.object(desk.engine, "get_default_backend_for_doctype", return_value="temporal"), \
+			patch.object(desk.engine, "ensure_workflow_started") as launch:
+			with self.assertRaises(StopIteration):
+				self.button(desk.NEW)
+			self.assertFalse(desk.execute(**self.button(desk.CHOOSE))["allow_new"])
+			with self.assertRaises(frappe.PermissionError):
+				desk.execute(**args, intent=uuid4().hex)
+			launch.assert_not_called()
+			self.assertFalse(frappe.db.exists(desk.INSTANCE, {"prozess_typ": self.key}))
+
+	def test_start_does_not_dispatch_events(self):
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		for event in ("after_insert", "on_update"):
+			typ.append("triggers", {"key": self.key + event, "source_doctype": desk.INSTANCE,
+				"source_event": event, "event_action": "start", "button_label": event})
+		typ.save()
+		outbox = desk.events.OUTBOX
+		before = frappe.db.count(outbox)
+		name = desk.execute(**self.button(desk.NEW), intent=uuid4().hex)["open"]
+		self.assertEqual(frappe.db.count(outbox), before)
+		frappe.get_doc(desk.INSTANCE, name).save()
+		self.assertEqual(frappe.db.count(outbox), before + 1)
+
+	def test_typed_values(self):
+		for kind, raw, expected in (("Check", "0", 0), ("Int", "5", 5), ("Currency", "3.5", 3.5)):
+			field = frappe._dict(fieldtype=kind, fieldname="value")
+			self.assertEqual(desk._normalize(field, raw), expected)
+			with self.assertRaises(frappe.PermissionError):
+				desk._normalize(field, "invalid")

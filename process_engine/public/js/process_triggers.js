@@ -75,16 +75,27 @@
 			const start = trigger.desk_action === "Neu starten";
 			if (!valid()) return frappe.msgprint(__("Bitte speichern und das Formular neu laden."));
 			const key = JSON.stringify(["desk-start", frappe.session.user, trigger.trigger_id, frm.doctype, name]);
-			const retry = window.sessionStorage.getItem(key);
-			if ((retry || start) && !await confirmStart(retry)) return;
-			let create = retry || start || trigger.desk_action === "Starten oder öffnen";
+			const pendingStart = JSON.parse(window.sessionStorage.getItem(key) || "null");
+			const picker = trigger.desk_action === "Auswählen";
+			const changed = pendingStart && pendingStart.revision !== trigger.revision;
+			if (changed) {
+				frappe.msgprint(__("Die Startregel oder Quelle hat sich geändert. Bitte den letzten Start prüfen."));
+				if (!picker && trigger.desk_action !== "Vorhandenen öffnen") return;
+			}
+			let create = start || trigger.desk_action === "Starten oder öffnen";
+			if (pendingStart && !changed) {
+				create = await confirmStart(true);
+				if (!create && !picker) return;
+			} else if (start && !await confirmStart()) return;
 			let selection;
 			while (valid()) {
 				const args = { trigger_id: trigger.trigger_id, source_name: name, revision: trigger.revision };
 				if (create) {
-					args.intent = retry || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+					args.intent = pendingStart?.intent || Array.from(crypto.getRandomValues(new Uint8Array(16)),
 						(byte) => byte.toString(16).padStart(2, "0")).join("");
-					window.sessionStorage.setItem(key, args.intent);
+					window.sessionStorage.setItem(key, JSON.stringify({
+						intent: args.intent, revision: trigger.revision,
+					}));
 				}
 				if (selection) args.selection = selection;
 				const { message } = await frappe.call({
@@ -95,6 +106,7 @@
 				}
 				if (!valid()) return;
 				if (message.open) return frappe.set_route("Form", "Prozess Instanz", message.open);
+				if (pendingStart) message.allow_new = false;
 				if (!message.choices?.length && !message.allow_new) {
 					return frappe.msgprint(__("Kein passender Vorgang zum Öffnen verfügbar."));
 				}

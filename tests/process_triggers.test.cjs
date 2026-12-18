@@ -73,7 +73,7 @@ test("a late response cannot restore a revoked trigger", async () => {
 
 function actions(mode, execute) {
 	const form = desk(async ({ args }) => args.trigger_id ? execute(args) : { message: [
-		{ desk_action: mode, button_label: mode, trigger_id: "Publication::check", modified: "now" },
+		{ revision: form.revision, desk_action: mode, button_label: mode, trigger_id: "Publication::check", modified: "now" },
 	] });
 	form.routes = [];
 	form.prompts = [];
@@ -145,4 +145,36 @@ test("selection requires an explicit action and retries a lost new start", async
 	assert.equal(intents.length, 2);
 	assert.equal(intents[0], intents[1]);
 	assert.deepEqual(form.routes, [["Form", "Prozess Instanz", "Two"]]);
+});
+
+test("replacing a trigger after a lost response does not replay with the new revision", async () => {
+	let requests = 0;
+	const form = actions("Neu starten", async () => { requests++; throw Error("lost"); });
+	for (const revision of ["original", "replacement"]) {
+		form.revision = revision;
+		await form.refresh();
+		await form.handlers[0]();
+	}
+	assert.equal(requests, 1);
+});
+
+test("declining a failed start retry still allows read-only selection", async () => {
+	let starts = 0;
+	const form = actions("Auswählen", async ({ intent, selection }) => {
+		if (intent) { starts++; throw Error("denied"); }
+		if (selection === "one") return { message: { open: "One" } };
+		return { message: { choices: [{ name: "One", selection: "one" }], allow_new: true } };
+	});
+	form.frappe.ui.Dialog = class {
+		fields_dict = { choices: { $wrapper: [] } };
+		$wrapper = { one() {} };
+		show() { this.fields_dict.choices.$wrapper.at(-1)(); }
+		hide() {}
+	};
+	await form.refresh();
+	await form.handlers[0]();
+	form.frappe.confirm = (_, yes, no) => { no(); return { $wrapper: { one() {} } }; };
+	await form.handlers[0]();
+	assert.equal(starts, 1);
+	assert.deepEqual(form.routes, [["Form", "Prozess Instanz", "One"]]);
 });
