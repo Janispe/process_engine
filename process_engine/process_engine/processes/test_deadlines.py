@@ -740,3 +740,62 @@ class TestDeadlines(TestCase):
 		self.assertEqual(effects, ["caller"])
 		self.assertEqual(frappe.db.get_value("ToDo", doc.aufgaben[0].todo, "description"), "caller")
 		self.assertFalse(self.load().aufgaben[0].erfuellt)
+
+	def test_worker_stale_after_conflict(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		retry, changed = Event(), Event()
+		locked = deadlines._locked
+
+		def lock(*args):
+			if not retry.is_set():
+				raise frappe.QueryDeadlockError(frappe.db.OperationalError(1020, "snapshot"))
+			return locked(*args)
+
+		def pause(attempt):
+			retry.set()
+			self.assertTrue(changed.wait(10))
+
+		with patch.object(deadlines, "_locked", lock), patch.object(deadlines, "_pause", pause):
+			future = self.worker(doc.aufgaben[0])
+			try:
+				self.assertTrue(retry.wait(10))
+				# Keep it due so only the generation prevents processing.
+				self.action("reschedule", due=add_days(today(), -1))
+				frappe.db.commit()
+			finally:
+				changed.set()
+			self.assertIsNone(future.result(timeout=20))
+		row = self.load().aufgaben[0]
+		self.assertGreater(row.wait_generation, doc.aufgaben[0].wait_generation)
+		self.assertFalse(row.erfuellt)
+
+	def test_worker_never_retries_business_errors(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		for error in (frappe.ValidationError("1213"), frappe.QueryTimeoutError("1205"),
+			frappe.db.OperationalError(9999, "1020")):
+			with self.subTest(error=error), patch.object(deadlines, "_locked", side_effect=error) as lock, \
+				patch.object(frappe, "log_error"), self.assertRaises(type(error)):
+				self.worker(doc.aufgaben[0]).result(timeout=20)
+			lock.assert_called_once()
+
+	def test_worker_with_preexisting_work_does_not_restart(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		execute = deadlines.execute
+		effects = []
+
+		def before(**kwargs):
+			frappe.db.after_commit.add(lambda: effects.append("caller"))
+			frappe.db.set_value("ToDo", doc.aufgaben[0].todo, "description", "caller")
+			with self.assertRaises(frappe.QueryTimeoutError):
+				execute(**kwargs)
+			self.assertFalse(effects)
+			self.assertEqual(frappe.db.get_value("ToDo", doc.aufgaben[0].todo, "description"), "caller")
+
+		error = frappe.QueryTimeoutError(frappe.db.OperationalError(1205, "timeout"))
+		with patch.object(deadlines, "execute", before), patch.object(deadlines, "_locked", side_effect=error) as lock:
+			self.worker(doc.aufgaben[0]).result(timeout=20)
+		lock.assert_called_once()
+		self.assertEqual(effects, ["caller"])

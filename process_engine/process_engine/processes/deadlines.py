@@ -514,18 +514,23 @@ def _callbacks():
 		yield job.after_job
 
 
-def _owns_transaction(name, row_name, generation):
+def _queue_entry(name, row_name, generation):
 	job = getattr(frappe.local, "job", None)
 	rq = get_current_job()
 	return (
-		not _RUNNING.get() and job and rq
+		not _RUNNING.get() and job is not None and rq is not None
 		and rq.func_name == "frappe.utils.background_jobs.execute_job"
 		and rq.kwargs.get("is_async") is True
 		and rq.kwargs.get("method") == job.method == _JOB
 		and rq.kwargs.get("kwargs") is job.kwargs
 		and job.kwargs == dict(name=name, row_name=row_name, generation=generation)
 		and rq.kwargs.get("user") == job.user == frappe.session.user
-		and not frappe.db._disable_transaction_control
+	)
+
+
+def _clean_transaction():
+	return (
+		not frappe.db._disable_transaction_control
 		and not frappe.db.transaction_writes
 		and not any(manager._functions for manager in _callbacks())
 	)
@@ -547,8 +552,9 @@ def _embedded(name, row_name, generation):
 			db.rollback(save_point=point)
 			db.release_savepoint(point)
 		except Exception as cleanup:
-			# A deadlock victim can already have lost the entire transaction.
-			raise error from cleanup
+			# Preserve the original DB cause if the server destroyed the savepoint.
+			if hasattr(error, "add_note"):
+				error.add_note(f"Deadline savepoint cleanup failed: {type(cleanup).__name__}")
 		finally:
 			# Frappe also resets this counter on ROLLBACK TO SAVEPOINT.
 			db.transaction_writes = writes
@@ -561,30 +567,40 @@ def _pause(attempt):
 	time.sleep(uniform(0.05, 0.1) * attempt)
 
 
+def _worker(name, row_name, generation):
+	if not _clean_transaction():
+		return _embedded(name, row_name, generation)
+	for attempt in range(1, _ATTEMPTS + 1):
+		try:
+			return _attempt(name, row_name, generation)
+		except Exception as error:
+			# after_job runs even on terminal failure, outside DB rollback.
+			frappe.local.job.after_job.reset()
+			if attempt == _ATTEMPTS or not _conflict(error):
+				raise
+			frappe.db.rollback()
+			frappe.local.request_cache.clear()
+			if not _clean_transaction():
+				# A rollback hook has started new work.
+				raise
+			_pause(attempt)
+
+
 @events.process_work
 def execute(name, row_name, generation):
 	"""Only the standalone queue job can restart. Frappe commits on success."""
-	owned = _owns_transaction(name, row_name, generation)
+	queued = _queue_entry(name, row_name, generation)
 	token = _RUNNING.set(True)
 	try:
-		if not owned:
+		if not queued:
 			return _embedded(name, row_name, generation)
-		for attempt in range(1, _ATTEMPTS + 1):
-			try:
-				return _attempt(name, row_name, generation)
-			except Exception as error:
-				# after_job runs even on terminal failure, outside DB rollback.
-				frappe.local.job.after_job.reset()
-				if not _conflict(error):
-					raise
-				if attempt == _ATTEMPTS:
-					# Frappe recursively retries raw InternalError without the job user.
-					if isinstance(error, frappe.db.InternalError):
-						wrapper = frappe.QueryTimeoutError if error.args[0] == 1205 else frappe.QueryDeadlockError
-						raise wrapper(error) from error
-					raise
-				frappe.db.rollback()
-				frappe.local.request_cache.clear()
-				_pause(attempt)
+		try:
+			return _worker(name, row_name, generation)
+		except frappe.db.InternalError as error:
+			# Frappe recursively retries raw InternalError without the job user.
+			if not _conflict(error):
+				raise
+			wrapper = frappe.QueryTimeoutError if error.args[0] == 1205 else frappe.QueryDeadlockError
+			raise wrapper(error) from error
 	finally:
 		_RUNNING.reset(token)
