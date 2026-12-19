@@ -201,3 +201,19 @@ test("discard a stale rejected request separately before a fresh confirmed start
 	assert.equal(requests[1].revision, "changed");
 	assert.deepEqual(form.routes, [["Form", "Prozess Instanz", "Fresh"]]);
 });
+
+test("routed triggers never offer producer paths in the mapping dialog", () => {
+	const messages = [];
+	const context = {
+		frappe: {
+			ui: { form: { on() {} } },
+			msgprint(message) { messages.push(message); },
+			call() { assert.fail("unexpected producer field lookup"); },
+		},
+		__: (message) => message,
+	};
+	const script = "process_engine/process_engine/doctype/prozess_typ/prozess_typ.js";
+	vm.runInNewContext(readFileSync(script, "utf8"), context);
+	context._open_trigger_mapping_dialog({}, { source_doctype: "ToDo", event_source_key: "notes" });
+	assert.match(messages[0], /JSON.*Prozessquelle/);
+});

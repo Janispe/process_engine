@@ -212,6 +212,85 @@ is consumed immediately. The worker rechecks the rule, source, permissions
 and chain under the initiating user. A delayed delivery cannot advance to
 another predecessor. Completed receipts retain only a digest for deduplication.
 
+### Events from related documents
+
+For example, one inspection report may cover several devices. Configure
+`source_doctype=Inspection Report`, `source_event=on_cancel`,
+`event_source_key=inspected_devices` and `event_cause_key=report_cancelled`.
+Configure `wake` with a wait step, `follow_up` with the root type, or both.
+For a pair, use two distinct trigger keys on the same process type, with
+identical producer DocType, event, source adapter and cause provider.
+The adapter must return the same evidence for both rows. Only an eligible
+open wait can wake. Only a fully closed chain can receive a successor.
+The engine selects exactly one eligible action under lock. A delayed wake
+cannot become a follow-up, or vice versa. Both actions share one receipt.
+The following example assumes immutable report lines, unique server-issued
+line identifiers, and a report that can be cancelled only once.
+
+```python
+from process_engine.process_engine.processes import EventSourceRef, ProcessPluginRegistry
+
+def cancelled(report, method):
+    if method == "on_cancel" and report.docstatus == 2:
+        return "cancelled"
+
+def devices(report, method, cause):
+    for line in report.devices:
+        yield EventSourceRef(name=line.device, evidence=line.name)
+
+def verified(report, method, cause, ref, device):
+    matches = [line for line in report.devices if line.name == ref.evidence]
+    return (cancelled(report, method) == cause and len(matches) == 1
+            and matches[0].device == ref.name == device.name and bool(device.requires_review))
+
+def register():
+    ProcessPluginRegistry.register_event_cause("report_cancelled", cancelled)
+    ProcessPluginRegistry.register_event_source(
+        "inspected_devices", trigger_doctype="Inspection Report", source_doctype="Device",
+        resolve=devices, verify=verified, version="1",
+    )
+```
+
+Register through `process_engine_runtimes`. Use stable callables and bump
+the adapter version whenever the meaning of the proof or cause changes.
+The trigger DocType is the event producer. The adapter's source DocType
+is the existing process source and supplies `src` for mapping and conditions.
+Enter source-relative paths directly in the Input Mapping JSON field.
+The producer field picker is disabled for routed events.
+No related-document mode is available for `start` or Desk buttons.
+
+The cause is a stable nonempty string unique per occurrence on the producer.
+For routed events, the cause provider and resolver both run at capture
+and again in the worker. They must reproduce the occurrence and exact
+target evidence from persisted data even when the producer timestamp is
+unchanged. A provider relying solely on get_doc_before_save() is unsuitable.
+Repeated follow-ups without an adapter retain their capture-only provider.
+Each evidence string must identify one relationship unambiguously. Never
+infer links from similarity. Both callbacks must be read-only and check
+access to any intermediate documents they consult. Verification must
+return exactly True for every proof for a target, both during capture
+and after commit as the initiating user. Recheck the event, relationship
+and business eligibility against authoritative data. If cancellation
+removes a link, use independent durable evidence or decline the action.
+The pre-save document alone cannot prove a link to a worker.
+
+One target and process type receive at most one action for the same
+producer and occurrence. Apart from the pair above, ambiguous rules,
+ineligible targets and open successor chains consume their receipts.
+Separate targets are evaluated independently. A queued job is bound to
+the captured document revisions, rule, adapter version, payload and
+specific wait generation or closed predecessor. Newer states require a
+new occurrence. Opaque identifiers are held in the internal outbox until
+consumption. Keep secrets and personal data out of identifiers.
+
+Return False for a rejected proof. Raise an exception for a technical
+outage. During capture, adapter outages are recorded in the error log.
+An unavailable verifier marks the target receipt failed for investigation.
+Without a verified snapshot there is no safe automatic replay. In the
+worker a technical outage leaves the original verified binding pending
+for the existing sweep. Denied access, changed evidence or a different
+cause prevent the action permanently.
+
 ### Buttons on saved Desk forms
 
 As System Manager, open **Prozess Typ → Trigger** on an active type with a

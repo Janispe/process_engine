@@ -31,7 +31,7 @@ TABLES = {
 	TYPE: "triggers validators update_hooks completion_blockers custom_task_handlers",
 	VERSION: "payload_field_specs schritte schritt_io schritt_kanten",
 }
-OPTIONAL_TRIGGER_FIELDS = ("source_event", "event_action", "wait_step", "previous_type", "event_cause_key", "desk_action")
+OPTIONAL_TRIGGER_FIELDS = ("source_event", "event_action", "wait_step", "previous_type", "event_cause_key", "event_source_key", "desk_action")
 DEADLINE_FIELDS = ("deadline_source", "deadline_reference", "wait_when")
 OBJECTS = {"wait_when", "konfig_json", "sichtbar_wenn", "freigabe_wenn", "visibility_when", "input_mapping_json"}
 
