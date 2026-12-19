@@ -11,7 +11,7 @@ from frappe import _
 from . import conditions, recurrence
 
 _PROCESS = ContextVar("process_work", default=False)
-_BOUND = ContextVar("bound_delivery", default=False)
+_BOUND = ContextVar("bound_delivery", default=None)
 _INSERT = object()
 INSTANCE = "Prozess Instanz"
 OUTBOX = "Prozess Ereignis"
@@ -216,24 +216,16 @@ def _eligible_payload(row, source):
 	return payload
 
 
-def bound_delivery():
-	return _BOUND.get()
+def bound_delivery(process_type, step_key):
+	return _BOUND.get() == (process_type, step_key)
 
 
 def _dispatch(event_args):
-	# A bound adapter verifies the captured target before handing off to wake.
-	token = _BOUND.set(bool(event_args[7:]))
-	try:
-		return _deliver(event_args)
-	finally:
-		_BOUND.reset(token)
-
-
-def _deliver(event_args):
 	from . import automatic, deadlines, ensure_process_runtimes_registered
 
 	doctype, name, method, typ, trigger_name, digest, actor, *binding = event_args
 	worker = frappe.session.user
+	token = _BOUND.set(None)
 	try:
 		if not actor or actor == "Guest" or not frappe.db.get_value("User", actor, "enabled"):
 			raise frappe.PermissionError
@@ -248,6 +240,10 @@ def _deliver(event_args):
 			return
 		if rule_digest(row) != digest or not _unique(row):
 			return
+		# Only a bound dispatcher may hand off a verified target without an
+		# explicit generation. The legacy wake path below rejects bindings.
+		if binding and row.event_action == "wake" and row.get("event_source_key"):
+			_BOUND.set((typ, row.wait_step.strip()))
 		validate_trigger(row)
 		payload = _eligible_payload(row, source)
 		if payload is None:
@@ -287,4 +283,5 @@ def _deliver(event_args):
 		doc.insert()
 		return automatic.start(doc.name).name
 	finally:
+		_BOUND.reset(token)
 		frappe.set_user(worker)

@@ -181,7 +181,13 @@ def _facts(doc, step):
 	keys = {rule["field"][8:] for rule in rules}
 	if not isinstance(values, dict) or not keys.issubset(values):
 		frappe.throw(_("Unvollständige Prüfung der Wiedervorlage."))
-	return {key: values[key] for key in keys}
+	version = frappe.get_cached_doc("Prozess Version", doc.prozess_version)
+	specs = {f.fieldname: f.fieldtype for f in version.payload_field_specs if f.fieldname in keys}
+	facts = {key: values[key] for key in keys}
+	automatic._check_types(facts, {
+		key: kind if kind in automatic.TYPES else "Data" for key, kind in specs.items()
+	})
+	return facts
 
 
 def recheck_wait(doc, *, expected_generation=None):
@@ -199,6 +205,7 @@ def recheck_wait(doc, *, expected_generation=None):
 		if not step.reopen_on_false or row.wait_state != "done":
 			continue
 		automatic._authorize(locked, frappe.session.user)
+		locked.check_permission("read")
 		current = next((r for r in doc.aufgaben if r.name == row.name), None)
 		if not current or current.wait_generation != row.wait_generation:
 			return False
@@ -230,7 +237,30 @@ def _reopen(doc, row, step):
 	history.append({"event": "reopen_on_false", "generation": row.wait_generation,
 		"user": frappe.session.user, "at": str(now_datetime())})
 	row.wait_audit = json.dumps(history)
+	doc.flags.verify_reopen = (_INTERNAL, row.name, row.wait_generation, row.wait_inputs)
 	return True
+
+
+def verify_reopen(engine, doc):
+	"""Check the persisted transition before scheduling any work from this save."""
+	request = doc.flags.verify_reopen
+	if not request or request[0] is not _INTERNAL:
+		return
+	doc.flags.verify_reopen = None
+	_, name, generation, inputs = request
+	current = automatic._locked(doc.name)
+	row = next((r for r in current.aufgaben if r.name == name), None)
+	if not row or not automatic._active(current) or current.prozess_version != doc.prozess_version:
+		raise frappe.ValidationError
+	step = engine.step_definition(current, row)
+	expected = "waiting" if engine._is_task_unlocked(current, row) else "blocked"
+	values = _facts(current, step)
+	if (
+		row.wait_state != expected or row.status != "Offen" or row.erfuellt
+		or row.wait_generation != generation or row.wait_inputs != inputs
+		or values is None or _inputs(step, values) != inputs
+	):
+		frappe.throw(_("Prüfergebnis oder Freigabe hat sich beim Speichern geändert."))
 
 
 def sync(engine, doc):
@@ -364,7 +394,7 @@ def wake(name, step_key, values, *, expected_generation=None):
 	doc, row, step = locked
 	if step.reopen_on_false:
 		if expected_generation is None:
-			if not events.bound_delivery():
+			if not events.bound_delivery(doc.prozess_typ, step_key):
 				return
 		elif type(expected_generation) is not int or row.wait_generation != expected_generation:
 			return

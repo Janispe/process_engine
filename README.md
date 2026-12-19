@@ -140,6 +140,29 @@ The five-minute scheduler recovers missed checks. A ToDo status change
 cannot complete a wait. Use the instance actions with write permission to
 reschedule or cancel it.
 
+### Rechecking a terminal wait
+
+Set `reopen_on_false: 1` on one local `wait_until` step with `wait_when`,
+no outputs and no dependent steps. Register
+`ProcessPluginRegistry.register_wait_checker(process_type, step_key, checker)`
+in the runtime. The server-side `checker(doc)` must verify source identity,
+permissions and current evidence on each call. Return a dictionary of typed
+condition fields without the `payload.` prefix, or `None` for no evidence.
+
+Lock source records first. In a trusted action, call `recheck_wait(doc)`
+from `process_engine.process_engine.processes` before the normal instance
+save. A true return value means the check was staged. The save reopens a
+completed wait only on confirmed false in a running instance. Delayed callers
+must supply `expected_generation` captured when the action originated.
+Let validation errors roll back the transaction. Retry a database deadlock
+at the transaction boundary with the original generation.
+
+For this opt-in, dates prompt review only. Complete the wait through a
+generation-bound delivery or server-side
+`deadlines.wake(name, step_key, values, expected_generation=generation)`
+using the generation captured at signal creation. Supply all condition
+fields. Shared payload changes and unbound document events cannot complete it.
+
 ### Document events
 
 On a process type, leave a trigger's `source_event` empty for a Desk button.

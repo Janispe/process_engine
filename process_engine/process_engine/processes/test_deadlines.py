@@ -417,7 +417,15 @@ class TestDeadlines(TestCase):
 				frappe.set_user("Administrator")
 				instance = self.load()
 				barrier.wait()
-				staged = deadlines.recheck_wait(instance)
+				generation = instance.aufgaben[0].wait_generation
+				try:
+					staged = deadlines.recheck_wait(instance)
+				except frappe.QueryDeadlockError:
+					# MariaDB can reject the losing snapshot (1020). Retry at
+					# the transaction boundary with the original generation.
+					frappe.db.rollback()
+					instance = self.load()
+					staged = deadlines.recheck_wait(instance, expected_generation=generation)
 				if staged:
 					instance.save()
 				frappe.db.commit()
@@ -445,3 +453,27 @@ class TestDeadlines(TestCase):
 		self.version.schritte[1].reopen_on_false = 1
 		with self.assertRaises(frappe.ValidationError):
 			deadlines.validate_definition(self.version)
+
+	def test_missing_or_changed_evidence(self):
+		doc = self.fixture(reopen=True)
+		self.release(doc.aufgaben[0].wait_generation)
+		frappe.db.commit()
+		for value in (None, {}, {"ready": "0"}):
+			doc = self.load()
+			ProcessPluginRegistry.register_wait_checker(doc.prozess_typ, "check", lambda doc: value)
+			deadlines.recheck_wait(doc)
+			if value is None:
+				doc.save()
+			else:
+				with self.assertRaises(frappe.ValidationError):
+					doc.save()
+			frappe.db.rollback()
+			self.assertTrue(self.load().aufgaben[0].erfuellt)
+		values = iter([{"ready": 0}, {"ready": 1}])
+		ProcessPluginRegistry.register_wait_checker(doc.prozess_typ, "check", lambda doc: next(values))
+		doc = self.load()
+		deadlines.recheck_wait(doc)
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+		frappe.db.rollback()
+		self.assertTrue(self.load().aufgaben[0].erfuellt)
