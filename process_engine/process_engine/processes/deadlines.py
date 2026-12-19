@@ -177,7 +177,7 @@ def _facts(doc, step):
 	values = binding[1](doc)
 	if values is None:
 		return None
-	_, rules = conditions.parse(step.wait_when)
+	_group, rules = conditions.parse(step.wait_when)
 	keys = {rule["field"][8:] for rule in rules}
 	if not isinstance(values, dict) or not keys.issubset(values):
 		frappe.throw(_("Unvollständige Prüfung der Wiedervorlage."))
@@ -247,7 +247,7 @@ def verify_reopen(engine, doc):
 	if not request or request[0] is not _INTERNAL:
 		return
 	doc.flags.verify_reopen = None
-	_, name, generation, inputs = request
+	_marker, name, generation, inputs = request
 	current = automatic._locked(doc.name)
 	row = next((r for r in current.aufgaben if r.name == name), None)
 	if not row or not automatic._active(current) or current.prozess_version != doc.prozess_version:
