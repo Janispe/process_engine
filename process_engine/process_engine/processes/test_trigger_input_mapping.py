@@ -74,19 +74,19 @@ class TestDbTriggerInputMapping(FrappeTestCase):
 			"doctype": "Prozess Typ", "name1": typ_name, "label": "TIM Test",
 			"is_active": 1, "default_process_type": "Beide",
 			"triggers": [{
-				"key": "from_wohnung", "source_doctype": "Wohnung", "button_label": "Start",
+				"key": "from_note", "source_doctype": "Note", "button_label": "Start",
 				"input_mapping_json": json.dumps({
-					"alter_mietvertrag": {"kind": "path", "path": "aktueller_mietvertrag"},
-					"prozess_typ": {"kind": "fixed", "value": "mieterwechsel"},
+					"subject": {"kind": "path", "path": "title"},
+					"prozess_typ": {"kind": "fixed", "value": "review"},
 				}),
 			}],
 		}).insert(ignore_permissions=True)
 		try:
 			cfg = get_runtime_config_for_typ(typ.name)
 			self.assertIsNotNone(cfg)
-			trig = next(t for t in cfg.triggers if t.key == "from_wohnung")
-			self.assertEqual(trig.input_mapping["alter_mietvertrag"], {"kind": "path", "path": "aktueller_mietvertrag"})
-			self.assertEqual(trig.input_mapping["prozess_typ"], {"kind": "fixed", "value": "mieterwechsel"})
+			trig = next(t for t in cfg.triggers if t.key == "from_note")
+			self.assertEqual(trig.input_mapping["subject"], {"kind": "path", "path": "title"})
+			self.assertEqual(trig.input_mapping["prozess_typ"], {"kind": "fixed", "value": "review"})
 		finally:
 			frappe.delete_doc("Prozess Typ", typ.name, force=True, ignore_permissions=True)
 
@@ -96,13 +96,13 @@ class TestDbTriggerInputMapping(FrappeTestCase):
 			"doctype": "Prozess Typ", "name1": typ_name, "label": "TIM Bad",
 			"is_active": 1, "default_process_type": "Beide",
 			"triggers": [{
-				"key": "from_wohnung", "source_doctype": "Wohnung", "button_label": "Start",
+				"key": "from_note", "source_doctype": "Note", "button_label": "Start",
 				"input_mapping_json": "{ kaputt",  # ungueltiges JSON
 			}],
 		}).insert(ignore_permissions=True)
 		try:
 			cfg = get_runtime_config_for_typ(typ.name)
-			trig = next(t for t in cfg.triggers if t.key == "from_wohnung")
+			trig = next(t for t in cfg.triggers if t.key == "from_note")
 			self.assertIsNone(trig.input_mapping)
 		finally:
 			frappe.delete_doc("Prozess Typ", typ.name, force=True, ignore_permissions=True)
