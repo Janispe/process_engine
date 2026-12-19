@@ -2,13 +2,15 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
 from frappe.utils import add_days, getdate, today
+from frappe.utils.background_jobs import get_redis_conn
+from rq.job import Job
 
 from . import automatic, deadlines
 from .engine import ProcessEngine, ProcessPluginRegistry
@@ -568,3 +570,276 @@ class TestDeadlines(TestCase):
 		deadlines.recheck_wait(doc)
 		doc.save()
 		self.assertEqual(doc.aufgaben[0].wait_state, "waiting")
+
+	def worker(self, row):
+		# Exercise the actual RQ and Frappe entry points on a separate connection.
+		name, row_name, generation = self.job(row)
+		job = Job.create("frappe.utils.background_jobs.execute_job", connection=get_redis_conn(),
+			kwargs=dict(site=frappe.local.site, method=deadlines._JOB, event=None, job_name=deadlines._JOB,
+				user="Guest", is_async=True, kwargs=dict(name=name, row_name=row_name, generation=generation)))
+		pool = ThreadPoolExecutor(max_workers=1)
+		self.addCleanup(pool.shutdown)
+		return pool.submit(job.perform)
+
+	def test_maintenance_lock_wait(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		automatic._locked(doc.name)
+		timed_out, released = Event(), Event()
+		locked = deadlines._locked
+		users = []
+
+		def lock(*args):
+			users.append(frappe.session.user)
+			frappe.db.sql("SET SESSION innodb_lock_wait_timeout = 1")
+			try:
+				return locked(*args)
+			except frappe.QueryTimeoutError as exc:
+				self.assertEqual(exc.__cause__.args[0], 1205)
+				timed_out.set()
+				raise
+
+		def pause(attempt):
+			self.assertTrue(released.wait(10))
+
+		with patch.object(deadlines, "_locked", lock), patch.object(deadlines, "_pause", pause):
+			future = self.worker(doc.aufgaben[0])
+			try:
+				if not timed_out.wait(5):
+					future.result(timeout=2)
+					self.fail("Expected a lock timeout")
+			finally:
+				frappe.db.rollback()
+				released.set()
+			self.assertTrue(future.result(timeout=20))
+		self.assertEqual(users, ["Guest", "Guest"])
+		self.assertTrue(self.load().aufgaben[0].erfuellt)
+
+	def test_maintenance_snapshot_conflict(self):
+		if not frappe.db.sql("SHOW VARIABLES LIKE 'innodb_snapshot_isolation'"):
+			self.skipTest("Snapshot isolation unavailable")
+		doc = self.fixture()
+		frappe.db.commit()
+		snapshot, updated = Event(), Event()
+		locked = deadlines._locked
+		conflicts = []
+
+		def lock(*args):
+			if not snapshot.is_set():
+				frappe.db.sql("SET SESSION innodb_snapshot_isolation = ON")
+				frappe.db.sql("SELECT name FROM `tabProzess Instanz` WHERE name=%s", doc.name)
+				snapshot.set()
+				self.assertTrue(updated.wait(10))
+			try:
+				return locked(*args)
+			except frappe.QueryDeadlockError as exc:
+				conflicts.append(exc.__cause__.args[0])
+				raise
+
+		with patch.object(deadlines, "_locked", lock):
+			future = self.worker(doc.aufgaben[0])
+			try:
+				self.assertTrue(snapshot.wait(10))
+				frappe.db.set_value(automatic.INSTANCE, doc.name, "modified", frappe.utils.now_datetime())
+				frappe.db.commit()
+			finally:
+				updated.set()
+			self.assertTrue(future.result(timeout=20))
+		self.assertEqual(conflicts, [1020])
+
+	def test_payment_hook_and_verification_restart(self):
+		effects, attempts = [], []
+
+		def hook(doc):
+			if doc.aufgaben[0].wait_state != "done":
+				return
+			attempts.append(frappe.session.user)
+			number = len(attempts)
+			frappe.db.after_commit.add(lambda: effects.append(("commit", number)))
+			frappe.local.job.after_job.add(lambda: effects.append(("job", number)))
+			if number == 1:
+				frappe.db.set_value("ToDo", doc.aufgaben[0].todo, "status", "Closed")
+				raise frappe.QueryDeadlockError(frappe.db.OperationalError(1213, "deadlock"))
+
+		def pause(attempt):
+			self.assertEqual(frappe.session.user, "Guest")
+			self.assertFalse(effects)
+			row = self.load().aufgaben[0]
+			self.assertFalse(row.erfuellt)
+			self.assertEqual(frappe.db.get_value("ToDo", row.todo, "status"), "Open")
+
+		doc = self.fixture(payment=True, hook=hook)
+		doc.payload_set("amount", 100)
+		doc.save()
+		frappe.db.commit()
+		self.queue.reset_mock()
+		verify = deadlines._verify_completion
+
+		def check(*args):
+			verify(*args)
+			if len(attempts) == 2:
+				raise frappe.db.OperationalError(1213, "deadlock")
+
+		with patch.object(deadlines, "_verify_completion", check), patch.object(deadlines, "_pause", pause):
+			self.assertTrue(self.worker(doc.aufgaben[0]).result(timeout=30))
+		self.assertEqual(attempts, ["Administrator"] * 3)
+		self.assertEqual(effects, [("commit", 3), ("job", 3)])
+		self.queue.assert_called_once()
+		self.assertIsNone(self.worker(doc.aufgaben[0]).result(timeout=20))
+		self.assertTrue(self.load().aufgaben[0].erfuellt)
+
+	def test_worker_exhaustion_and_sweep(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		self.queue.reset_mock()
+		with patch.object(deadlines, "_locked", side_effect=frappe.db.InternalError(1020, "snapshot")) as lock, \
+			patch.object(frappe, "log_error"), self.assertRaises(frappe.QueryDeadlockError) as caught:
+			self.worker(doc.aufgaben[0]).result(timeout=20)
+		self.assertEqual(lock.call_count, 3)
+		self.assertEqual(caught.exception.__cause__.args[0], 1020)
+		deadlines.sweep()
+		self.queue.assert_any_call(*self.job(doc.aufgaben[0]))
+		self.assertTrue(self.worker(doc.aufgaben[0]).result(timeout=20))
+
+	def test_worker_rechecks_permission(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		authorize = automatic._authorize
+		actors = []
+
+		def check(instance, actor):
+			actors.append((actor, frappe.session.user))
+			authorize(instance, actor)
+			if len(actors) == 1:
+				raise frappe.QueryDeadlockError(frappe.db.OperationalError(1020, "snapshot"))
+			raise frappe.PermissionError
+
+		with patch.object(automatic, "_authorize", check), patch.object(frappe, "log_error"), \
+			self.assertRaises(frappe.PermissionError):
+			self.worker(doc.aufgaben[0]).result(timeout=20)
+		self.assertEqual(actors, [("Administrator", "Administrator")] * 2)
+		self.assertFalse(self.load().aufgaben[0].erfuellt)
+
+	def test_embedded_conflict_preserves_caller(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		effects = []
+		frappe.db.set_value("ToDo", doc.aufgaben[0].todo, "description", "caller")
+		frappe.db.after_commit.add(lambda: effects.append("caller"))
+
+		def fail(*args):
+			frappe.db.after_commit.add(lambda: effects.append("failed"))
+			raise frappe.db.OperationalError(1205, "timeout")
+
+		with patch.object(deadlines, "_verify_completion", side_effect=fail) as verify, \
+			self.assertRaises(frappe.db.OperationalError):
+			deadlines.execute(*self.job(doc.aufgaben[0]))
+		verify.assert_called_once()
+		self.assertFalse(effects)
+		frappe.db.commit()
+		self.assertEqual(effects, ["caller"])
+		self.assertEqual(frappe.db.get_value("ToDo", doc.aufgaben[0].todo, "description"), "caller")
+		self.assertFalse(self.load().aufgaben[0].erfuellt)
+
+	def test_worker_stale_after_conflict(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		retry, changed = Event(), Event()
+		locked = deadlines._locked
+
+		def lock(*args):
+			if not retry.is_set():
+				raise frappe.QueryDeadlockError(frappe.db.OperationalError(1020, "snapshot"))
+			return locked(*args)
+
+		def pause(attempt):
+			retry.set()
+			self.assertTrue(changed.wait(10))
+
+		with patch.object(deadlines, "_locked", lock), patch.object(deadlines, "_pause", pause):
+			future = self.worker(doc.aufgaben[0])
+			try:
+				self.assertTrue(retry.wait(10))
+				# Keep it due so only the generation prevents processing.
+				self.action("reschedule", due=add_days(today(), -1))
+				frappe.db.commit()
+			finally:
+				changed.set()
+			self.assertIsNone(future.result(timeout=20))
+		row = self.load().aufgaben[0]
+		self.assertGreater(row.wait_generation, doc.aufgaben[0].wait_generation)
+		self.assertFalse(row.erfuellt)
+
+	def test_worker_never_retries_business_errors(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		for error in (frappe.ValidationError("1213"), frappe.QueryTimeoutError("1205"),
+			frappe.db.OperationalError(9999, "1020")):
+			with self.subTest(error=error), patch.object(deadlines, "_locked", side_effect=error) as lock, \
+				patch.object(frappe, "log_error"), self.assertRaises(type(error)):
+				self.worker(doc.aufgaben[0]).result(timeout=20)
+			lock.assert_called_once()
+
+	def test_worker_with_preexisting_work_does_not_restart(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		execute = deadlines.execute
+		effects = []
+
+		def before(**kwargs):
+			frappe.db.after_commit.add(lambda: effects.append("caller"))
+			frappe.db.set_value("ToDo", doc.aufgaben[0].todo, "description", "caller")
+			with self.assertRaises(frappe.QueryTimeoutError):
+				execute(**kwargs)
+			self.assertFalse(effects)
+			self.assertEqual(frappe.db.get_value("ToDo", doc.aufgaben[0].todo, "description"), "caller")
+
+		error = frappe.QueryTimeoutError(frappe.db.OperationalError(1205, "timeout"))
+		with patch.object(deadlines, "execute", before), patch.object(deadlines, "_locked", side_effect=error) as lock:
+			self.worker(doc.aufgaben[0]).result(timeout=20)
+		lock.assert_called_once()
+		self.assertEqual(effects, ["caller"])
+
+	def test_embedded_transaction_lost(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		effects = []
+		todo = doc.aufgaben[0].todo
+		frappe.db.set_value("ToDo", todo, "description", "caller")
+		frappe.db.after_commit.add(lambda: effects.append("commit"))
+		frappe.db.after_rollback.add(lambda: effects.append("rollback"))
+		error = frappe.db.OperationalError(1213, "deadlock")
+
+		def victim(*args):
+			# Destroy the transaction and savepoint without Frappe's callback cleanup.
+			frappe.db.sql("ROLLBACK")
+			raise frappe.QueryDeadlockError(error) from error
+
+		with patch.object(deadlines, "_verify_completion", side_effect=victim) as verify, \
+			self.assertRaises(frappe.QueryDeadlockError) as caught:
+			deadlines.execute(*self.job(doc.aufgaben[0]))
+		verify.assert_called_once()
+		self.assertIs(caught.exception.__cause__, error)
+		self.assertEqual(frappe.db.transaction_writes, 0)
+		frappe.db.commit()
+		self.assertEqual(effects, ["rollback"])
+		self.assertNotEqual(frappe.db.get_value("ToDo", todo, "description"), "caller")
+
+	def test_embedded_realtime_messages(self):
+		doc = self.fixture()
+		frappe.db.commit()
+
+		def fail(*args):
+			frappe.publish_realtime("discard", after_commit=True)
+			raise frappe.ValidationError
+
+		for pending in (False, True):
+			with self.subTest(pending=pending), patch("frappe.realtime.emit_via_redis") as emit:
+				if pending:
+					frappe.publish_realtime("before", after_commit=True)
+				with patch.object(deadlines, "_verify_completion", fail), self.assertRaises(frappe.ValidationError):
+					deadlines.execute(*self.job(doc.aufgaben[0]))
+				frappe.publish_realtime("after", after_commit=True)
+				frappe.db.commit()
+				self.assertEqual([call.args[0] for call in emit.call_args_list],
+					["before", "after"] if pending else ["after"])
