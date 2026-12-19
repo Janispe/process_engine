@@ -15,7 +15,11 @@ def digest(*values):
 def provider(row):
 	from . import ProcessPluginRegistry, ensure_process_runtimes_registered
 
-	ensure_process_runtimes_registered()
+	loaded = ensure_process_runtimes_registered()
+	if not loaded and row.get("event_source_key") and row.event_cause_key not in ProcessPluginRegistry._event_causes:
+		from .routing import AdapterUnavailable
+
+		raise AdapterUnavailable("Event cause registration unavailable")
 	fn = ProcessPluginRegistry._event_causes.get(row.event_cause_key)
 	if not callable(fn) or not (row.event_action == "follow_up" or (row.event_action == "wake" and row.get("event_source_key"))):
 		frappe.throw(_("Ungültiger Anlass-Provider für Trigger {0}.").format(row.key))

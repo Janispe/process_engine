@@ -1051,3 +1051,52 @@ class TestEvents(TestCase):
 		registry[self.key] = original
 		self.assertEqual(events.execute(job), self.root)
 		self.assertIsNone(events.execute(job))
+
+	def test_observed_mismatch_precedes_adapter_outage(self):
+		from . import routing
+
+		self.routed()
+		job, = self.route("proof")
+		self.proof = "outage"
+		self.links.append(EventSourceRef(self.source.name, "line-2"))
+		self.assertIsNone(events.execute(job))
+		frappe.db.commit()
+		self.links.pop()
+		self.proof = True
+		self.assertIsNone(events.execute(job))
+		changed, = self.route("cause")
+		self.cause = "different"
+		with patch.object(routing, "_references", side_effect=RuntimeError) as resolve:
+			self.assertIsNone(events.execute(changed))
+			resolve.assert_not_called()
+		frappe.db.commit()
+		self.cause = "cause"
+		self.assertIsNone(events.execute(changed))
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 1)
+
+	def test_registration_outage_preserves_verified_job(self):
+		from . import ProcessPluginRegistry
+
+		self.routed()
+		job, = self.route("hook")
+		hooks, attr = frappe.get_hooks, frappe.get_attr
+		path = "synthetic.register"
+
+		def get_hooks(key=None, *args, **kwargs):
+			return [path] if key == "process_engine_runtimes" else hooks(key, *args, **kwargs)
+
+		def get_attr(name, *args, **kwargs):
+			if name == path:
+				raise RuntimeError("Unavailable")
+			return attr(name, *args, **kwargs)
+
+		for registry in (ProcessPluginRegistry._event_sources, ProcessPluginRegistry._event_causes):
+			with patch.dict(registry), patch.object(frappe, "get_hooks", get_hooks), \
+				patch.object(frappe, "get_attr", get_attr), patch.object(frappe, "log_error") as log:
+				del registry[self.key]
+				self.assertIsNone(events.execute(job))
+				log.assert_called()
+				frappe.db.commit()
+				self.assertEqual(frappe.db.get_value(events.OUTBOX, job, ["consumed", "failed"]), (0, 0))
+		self.assertTrue(events.execute(job))
+		self.assertIsNone(events.execute(job))

@@ -25,7 +25,9 @@ def _private_checks():
 def adapter(row):
 	from . import ProcessPluginRegistry, ensure_process_runtimes_registered
 
-	ensure_process_runtimes_registered()
+	loaded = ensure_process_runtimes_registered()
+	if not loaded and row.event_source_key not in ProcessPluginRegistry._event_sources:
+		raise AdapterUnavailable("Event source registration unavailable")
 	value = ProcessPluginRegistry._event_sources.get(row.event_source_key)
 	if (not value or value.trigger_doctype != row.source_doctype
 		or row.event_action not in ("wake", "follow_up") or not row.event_cause_key):
@@ -57,12 +59,12 @@ def _references(doc, method, cause, provider):
 	return refs
 
 
-def _resolve(doc, method, row):
+def _resolve(doc, method, row, expected=None):
 	provider = adapter(row)
 	fn = recurrence.provider(row)
 	try:
 		cause = fn(doc, method)
-		if not isinstance(cause, str) or not cause.strip():
+		if not isinstance(cause, str) or not cause.strip() or (expected is not None and cause != expected):
 			return
 		refs = _references(doc, method, cause, provider)
 	except (frappe.QueryDeadlockError, InvalidReference, frappe.PermissionError):
@@ -247,13 +249,19 @@ def dispatch(doc, row, binding, parent):
 		and r.source_doctype == doc.doctype and r.source_event == row.source_event]
 	if _signature(rows) != signature:
 		return
-	rules = []
 	try:
+		# A known mismatch is final even if another check would fail transiently.
+		bound = _resolve(doc, row.source_event, row, expected=cause)
+		if not bound or sorted(bound[2].get(name, ())) != evidence:
+			return
+		rules = [(row, evidence)]
 		for candidate in rows:
-			resolved = _resolve(doc, row.source_event, candidate)
+			if candidate.name == row.name:
+				continue
+			resolved = _resolve(doc, row.source_event, candidate, expected=cause)
 			if resolved:
-				doctype, current, refs = resolved
-				if current == cause and name in refs and doctype == adapter(row).source_doctype:
+				doctype, _, refs = resolved
+				if name in refs and doctype == bound[0]:
 					rules.append((candidate, sorted(refs[name])))
 	except (InvalidReference, frappe.PermissionError):
 		return

@@ -18,7 +18,7 @@ from process_engine.process_engine.processes.engine import (
 )
 
 
-def ensure_process_runtimes_registered() -> None:
+def ensure_process_runtimes_registered() -> bool:
 	"""Consumer-Apps registrieren ihre Process-Runtimes via Hook
 	`process_engine_runtimes`. Beispiel in consumer-app hooks.py:
 
@@ -31,6 +31,7 @@ def ensure_process_runtimes_registered() -> None:
 	"""
 	import frappe
 
+	loaded = True
 	for callable_path in frappe.get_hooks("process_engine_runtimes") or []:
 		path = (callable_path or "").strip()
 		if not path:
@@ -38,10 +39,12 @@ def ensure_process_runtimes_registered() -> None:
 		try:
 			frappe.get_attr(path)()
 		except Exception:
+			loaded = False
 			frappe.log_error(
 				title=f"process_engine: runtime registration failed ({path})",
 				message=frappe.get_traceback(),
 			)
+	return loaded
 
 
 __all__ = [
