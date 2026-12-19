@@ -26,12 +26,14 @@
   "deadline_source",
   "deadline_reference",
   "wait_when",
+  "reopen_on_false",
   "editor_x",
   "editor_y"
  ],
  "fields": [
   {"fieldname": "deadline_source", "fieldtype": "Select", "label": "Frist ab", "options": "\npayload\npredecessor"},
   {"fieldname": "deadline_reference", "fieldtype": "Data", "label": "Datumsfeld oder Vorgängerschlüssel"},
+  {"fieldname": "reopen_on_false", "label": "Bei Bedingungsrückfall erneut öffnen", "fieldtype": "Check", "default": "0", "depends_on": "eval:doc.task_type=='wait_until'"},
   {"fieldname": "wait_when", "fieldtype": "Code", "label": "Abschlussbedingung der Wiedervorlage", "options": "JSON"},
   {"fieldname": "automatisch", "fieldtype": "Check", "label": "Automatisch", "default": "0"},
   {

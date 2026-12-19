@@ -42,7 +42,7 @@ class TestDeadlines(TestCase):
 		self.created.append((doc.doctype, doc.name))
 		return doc
 
-	def fixture(self, payment=False, relative=False, reference=None, backend="local", hook=None, flag=False):
+	def fixture(self, payment=False, relative=False, reference=None, backend="local", hook=None, flag=False, reopen=False):
 		key = "wait_" + uuid4().hex[:12]
 		if hook:
 			restore = patch.dict(ProcessPluginRegistry._update_hooks, {key: hook})
@@ -62,6 +62,16 @@ class TestDeadlines(TestCase):
 		if hook:
 			steps[1].update(task_type="wait_until", deadline_source="payload", deadline_reference="scheduled")
 		ports = [{"step_key": "finish", "kind": "step_input", "target": "check"}]
+		if reopen:
+			wait.update(titel="Device release", reopen_on_false=1,
+				wait_when='{"all":[{"field":"payload.ready","op":"==","value":1}]}',
+				freigabe_wenn='{"all":[{"field":"payload.amount","op":">","value":0}]}')
+			ports = [{"step_key": "check", "kind": "payload_input", "target": "ready"}]
+			self.ready = 1
+			restore = patch.dict(ProcessPluginRegistry._wait_checkers)
+			restore.start()
+			self.addCleanup(restore.stop)
+			ProcessPluginRegistry.register_wait_checker(typ.name, "check", lambda doc: {"ready": self.ready})
 		if relative:
 			wait.update(deadline_source="predecessor", deadline_reference=reference, default_faelligkeit_tage=2)
 			for parent in ("first", "second"):
@@ -314,3 +324,124 @@ class TestDeadlines(TestCase):
 			results = [f.result(timeout=60) for f in [pool.submit(compete) for _ in range(2)]]
 		self.assertCountEqual(results, [True, None])
 		self.assertTrue(self.load().aufgaben[0].erfuellt)
+
+	def release(self, generation):
+		return deadlines.wake(self.name, "check", {"ready": 1}, expected_generation=generation)
+
+	def test_device_cycles(self):
+		doc = self.fixture(reopen=True)
+		frappe.db.commit()
+		for cycle in range(2):
+			job = self.job(doc.aufgaben[0])
+			self.ready = 1
+			self.assertIsNone(deadlines.wake(self.name, "check", {"ready": 1}))
+			self.assertEqual(self.release(job[-1]), self.name)
+			doc = self.load()
+			row = doc.aufgaben[0]
+			generation, todo = row.wait_generation, row.todo
+			self.assertTrue(row.erfuellt)
+			self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Closed")
+			self.assertTrue(deadlines.recheck_wait(doc))
+			doc.save()
+			self.assertEqual(row.wait_state, "done")
+			self.ready = 0
+			self.assertFalse(deadlines.recheck_wait(doc, expected_generation=job[-1]))
+			self.assertTrue(deadlines.recheck_wait(doc))
+			self.assertTrue(deadlines.recheck_wait(doc))
+			doc.save()
+			doc = self.load()
+			row = doc.aufgaben[0]
+			self.assertEqual((row.wait_state, row.wait_generation), ("waiting", generation + 1))
+			self.assertFalse(row.erfuellt or row.erfuellt_am or row.erfuellt_von)
+			self.assertEqual(json.loads(row.wait_inputs), {"ready": 0})
+			self.assertEqual(len(json.loads(row.wait_audit)), cycle + 1)
+			self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Open")
+			self.assertIsNone(self.release(row.wait_generation))
+			self.ready = 1
+			self.assertIsNone(self.release(job[-1]))
+			deadlines.execute(*job)
+			deadlines.execute(*self.job(row))
+			doc = self.load()
+			self.assertFalse(doc.aufgaben[0].erfuellt)
+			with self.assertRaises(frappe.ValidationError):
+				ProcessEngine.for_instance(doc).validate_completion(doc)
+
+	def test_device_block_cancel_and_rollback(self):
+		doc = self.fixture(reopen=True)
+		self.release(doc.aufgaben[0].wait_generation)
+		frappe.db.commit()
+		self.ready = 0
+		doc = self.load()
+		frappe.set_user("Guest")
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				deadlines.recheck_wait(doc)
+		finally:
+			frappe.set_user("Administrator")
+		deadlines.recheck_wait(doc)
+		doc.save()
+		frappe.db.rollback()
+		doc = self.load()
+		row = doc.aufgaben[0]
+		self.assertTrue(row.erfuellt)
+		self.assertFalse(row.wait_audit)
+		self.assertEqual(frappe.db.get_value("ToDo", row.todo, "status"), "Closed")
+		doc.payload_set("amount", 0)
+		deadlines.recheck_wait(doc)
+		doc.save()
+		self.assertEqual(row.wait_state, "blocked")
+		self.assertFalse(row.erfuellt)
+		self.assertEqual(frappe.db.get_value("ToDo", row.todo, "status"), "Cancelled")
+		doc.payload_set("amount", 20)
+		doc.save()
+		self.assertEqual(row.wait_state, "waiting")
+		self.action("cancel_wait", confirm=1)
+		doc = self.load()
+		self.assertFalse(deadlines.recheck_wait(doc))
+		self.assertEqual(doc.aufgaben[0].wait_state, "cancelled")
+		with self.assertRaises(frappe.ValidationError):
+			ProcessEngine.for_instance(doc).validate_completion(doc)
+
+	def test_concurrent_rechecks(self):
+		doc = self.fixture(reopen=True)
+		self.release(doc.aufgaben[0].wait_generation)
+		frappe.db.commit()
+		self.ready = 0
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+		barrier = Barrier(2, timeout=30)
+
+		def compete():
+			frappe.init(site=site, sites_path=sites_path)
+			try:
+				frappe.connect()
+				frappe.set_user("Administrator")
+				instance = self.load()
+				barrier.wait()
+				staged = deadlines.recheck_wait(instance)
+				if staged:
+					instance.save()
+				frappe.db.commit()
+				return staged
+			finally:
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			results = [f.result(timeout=60) for f in [pool.submit(compete) for _ in range(2)]]
+		self.assertCountEqual(results, [True, False])
+		self.assertEqual(len(json.loads(self.load().aufgaben[0].wait_audit)), 1)
+
+	def test_legacy_and_invalid_successor(self):
+		doc = self.fixture(payment=True)
+		deadlines.wake(self.name, "check", {"amount": 100})
+		doc = self.load()
+		doc.payload_set("amount", 0)
+		self.assertFalse(deadlines.recheck_wait(doc))
+		doc.save()
+		self.assertTrue(doc.aufgaben[0].erfuellt)
+		self.version.schritte[0].reopen_on_false = 1
+		with self.assertRaises(frappe.ValidationError):
+			deadlines.validate_definition(self.version)
+		self.version.schritte[0].reopen_on_false = 0
+		self.version.schritte[1].reopen_on_false = 1
+		with self.assertRaises(frappe.ValidationError):
+			deadlines.validate_definition(self.version)

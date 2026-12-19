@@ -103,6 +103,9 @@ class TestDefinitions(FrappeTestCase):
 		step.task_type = "wait_until"
 		step.deadline_source = "predecessor"
 		step.deadline_reference = "collect"
+		self.assertNotIn("reopen_on_false", definition(step))
+		step.reopen_on_false = 1
+		self.assertEqual(definition(step)["reopen_on_false"], 1)
 		step.wait_when = '{"all":[{"field":"payload.draft","op":"is_not_empty"}]}'
 		path = self.write(typ.name1, definition(version), True)
 		original = path.read_bytes()

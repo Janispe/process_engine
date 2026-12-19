@@ -106,6 +106,8 @@ def definition(doc):
 		for key in DEADLINE_FIELDS:
 			if doc.get(key):
 				data[key] = parse(doc.get(key)) if key == "wait_when" else doc.get(key)
+		if int(doc.get("reopen_on_false") or 0):
+			data["reopen_on_false"] = 1
 		if int(doc.get("automatisch") or 0):
 			data["automatisch"] = 1
 	for table in TABLES.get(doc.doctype, "").split():
@@ -124,6 +126,10 @@ def fields(doctype, data):
 		keys.update(key for key in OPTIONAL_TRIGGER_FIELDS if key in data)
 	if doctype == STEP:
 		keys.update(key for key in DEADLINE_FIELDS if key in data)
+		if "reopen_on_false" in data:
+			require(meta.has_field("reopen_on_false") and type(data["reopen_on_false"]) is int
+				and data["reopen_on_false"] == 1, "Unsupported reopen_on_false opt-in")
+			result["reopen_on_false"] = 1
 	if doctype == STEP and "automatisch" in data:
 		require(
 			type(data["automatisch"]) is int and data["automatisch"] == 1 and meta.has_field("automatisch"),

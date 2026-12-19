@@ -138,6 +138,13 @@ def get_process_runtime_config(doctype: str) -> ProcessRuntimeConfig | None:
 
 
 class ProcessPluginRegistry:
+	_wait_checkers: dict[str, tuple[str, Callable[[Document], dict | None]]] = {}
+
+	@classmethod
+	def register_wait_checker(cls, process_type: str, step_key: str, checker: Callable) -> None:
+		"""Bind a terminal wait to a trusted current-state reader for this process type."""
+		cls._wait_checkers[process_type] = (step_key, checker)
+
 	_event_causes: dict[str, Callable[[Document, str], str | None]] = {}
 
 	@classmethod

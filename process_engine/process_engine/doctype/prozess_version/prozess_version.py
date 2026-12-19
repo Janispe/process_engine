@@ -204,6 +204,7 @@ class ProzessVersion(Document):
 					s.get("deadline_source") or "",
 					s.get("deadline_reference") or "",
 					s.get("wait_when") or "",
+					int(s.get("reopen_on_false") or 0),
 					int(s.get("reihenfolge") or 0),
 					(s.get("konfig_json") or "").strip(),
 					(s.get("sichtbar_wenn") or "").strip(),

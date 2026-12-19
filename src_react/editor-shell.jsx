@@ -265,6 +265,11 @@ function Inspector({
               <label>Abschlussbedingung (JSON, leer für Abschluss am Termin)</label>
               <textarea className="mono" rows={3} value={step.wait_when || ""} disabled={readOnly}
                         onChange={(e) => onPatchStep({ wait_when: e.target.value })} />
+              <label>
+                <input type="checkbox" checked={!!Number(step.reopen_on_false)} disabled={readOnly}
+                       onChange={(e) => onPatchStep({ reopen_on_false: e.target.checked ? 1 : 0 })} />
+                Bei Bedingungsrückfall erneut öffnen (nur ohne Folgeschritte)
+              </label>
             </>}
           </div>
           <div className="insp-field">

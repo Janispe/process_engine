@@ -11,6 +11,7 @@ from frappe import _
 from . import conditions, recurrence
 
 _PROCESS = ContextVar("process_work", default=False)
+_BOUND = ContextVar("bound_delivery", default=False)
 _INSERT = object()
 INSTANCE = "Prozess Instanz"
 OUTBOX = "Prozess Ereignis"
@@ -215,7 +216,20 @@ def _eligible_payload(row, source):
 	return payload
 
 
+def bound_delivery():
+	return _BOUND.get()
+
+
 def _dispatch(event_args):
+	# A bound adapter verifies the captured target before handing off to wake.
+	token = _BOUND.set(bool(event_args[7:]))
+	try:
+		return _deliver(event_args)
+	finally:
+		_BOUND.reset(token)
+
+
+def _deliver(event_args):
 	from . import automatic, deadlines, ensure_process_runtimes_registered
 
 	doctype, name, method, typ, trigger_name, digest, actor, *binding = event_args
@@ -240,6 +254,8 @@ def _dispatch(event_args):
 			return
 		link = {"quelle_doctype": doctype, "quelle_name": name}
 		if row.event_action == "wake":
+			if binding:
+				return
 			target = _one({**link, "prozess_typ": typ, "status": "In Bearbeitung", "docstatus": 0})
 			if target:
 				return deadlines.wake(target, row.wait_step.strip(), payload)
