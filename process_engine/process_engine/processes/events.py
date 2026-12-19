@@ -186,6 +186,11 @@ def execute(delivery):
 			else:
 				frappe.db.delete(OUTBOX, {"name": delivery})
 			return result
+		except routing.AdapterUnavailable:
+			# Preserve the locked, verified envelope for the existing outbox sweep.
+			frappe.db.rollback(save_point="event_dispatch")
+			frappe.logger().warning("Pending event verification %s", delivery)
+			return
 		except frappe.QueryDeadlockError:
 			# MariaDB can reject the locking read after a concurrent start (1020).
 			frappe.db.rollback()
@@ -245,7 +250,7 @@ def _dispatch(event_args):
 			return
 		validate_trigger(row)
 		if row.event_source_key:
-			return routing.dispatch(source, row, binding)
+			return routing.dispatch(source, row, binding, parent)
 		payload = _eligible_payload(row, source)
 		if payload is None:
 			return

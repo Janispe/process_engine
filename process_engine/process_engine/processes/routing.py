@@ -33,6 +33,14 @@ def adapter(row):
 	return value
 
 
+class AdapterUnavailable(Exception):
+	"""A technical failure does not invalidate a previously proven occurrence."""
+
+
+class InvalidReference(Exception):
+	pass
+
+
 def _references(doc, method, cause, provider):
 	from . import EventSourceRef
 
@@ -42,11 +50,54 @@ def _references(doc, method, cause, provider):
 		if not isinstance(ref, EventSourceRef) or not all(
 			isinstance(s, str) and s and s.strip() == s for s in (ref.name, ref.evidence)
 		):
-			raise ValueError
+			raise InvalidReference
 		if owners.setdefault(ref.evidence, ref.name) != ref.name:
-			raise ValueError
+			raise InvalidReference
 		refs[ref.name].add(ref.evidence)
 	return refs
+
+
+def _resolve(doc, method, row):
+	provider = adapter(row)
+	fn = recurrence.provider(row)
+	try:
+		cause = fn(doc, method)
+		if not isinstance(cause, str) or not cause.strip():
+			return
+		refs = _references(doc, method, cause, provider)
+	except (frappe.QueryDeadlockError, InvalidReference, frappe.PermissionError):
+		raise
+	except Exception:
+		raise AdapterUnavailable("Event source resolution failed") from None
+	return provider.source_doctype, cause, refs
+
+
+def _select(doc, cause, name, rules):
+	"""Only a complementary pair may share the same target and receipt."""
+	from . import events
+
+	if len(rules) > 1:
+		if len(rules) != 2 or {row.event_action for row, _ in rules} != {"wake", "follow_up"}:
+			return
+		if len({(row.event_source_key, row.event_cause_key) for row, _ in rules}) != 1:
+			return
+		if rules[0][1] != rules[1][1]:
+			return
+	matches = []
+	for row, evidence in rules:
+		if not events._unique(row):
+			return
+		result = _check(doc, row, name, cause, evidence)
+		if result:
+			matches.append((row, evidence, result))
+	if len(matches) == 1:
+		return matches[0]
+
+
+def _signature(rows):
+	from .events import rule_digest
+
+	return digest(sorted((row.name, rule_digest(row)) for row in rows))
 
 
 @_private_checks()
@@ -57,26 +108,27 @@ def capture(doc, method, candidates):
 		automatic._authorize_actor(frappe.session.user)
 	except frappe.PermissionError:
 		return []
-	if not doc.has_permission("read"):
+	if not frappe.has_permission(doc.doctype, "read", doc=doc, user=frappe.session.user):
 		return []
 	groups = defaultdict(list)
+	by_type = defaultdict(list)
+	envelopes = {}
 	blocked_types = set()
 	for row, args in candidates:
+		by_type[row.parent].append(row)
+		envelopes[row.name] = args
 		try:
-			provider = adapter(row)
-			cause = recurrence.provider(row)(doc, method)
-			if not isinstance(cause, str) or not cause.strip():
-				continue
-			refs = _references(doc, method, cause, provider)
-		except frappe.QueryDeadlockError:
-			raise
-		except Exception:
+			resolved = _resolve(doc, method, row)
+		except (InvalidReference, frappe.PermissionError, frappe.ValidationError, AdapterUnavailable) as exc:
 			# Only rules for this type can overlap the failed resolution.
 			blocked_types.add(row.parent)
+			if isinstance(exc, AdapterUnavailable):
+				frappe.log_error(title="Event routing", message="Source resolution unavailable during capture")
 			continue
-		for name, evidence in refs.items():
-			key = (provider.source_doctype, name, row.parent, cause)
-			groups[key].append((row, args, sorted(evidence)))
+		if resolved:
+			doctype, cause, refs = resolved
+			for name, evidence in refs.items():
+				groups[doctype, name, row.parent, cause].append((row, sorted(evidence)))
 
 	pending = []
 	for key, rules in sorted(groups.items()):
@@ -87,12 +139,18 @@ def capture(doc, method, candidates):
 		if frappe.db.get_value(events.OUTBOX, receipt, "name"):
 			continue
 		envelope = None
-		if len(rules) == 1:
-			row, args, evidence = rules[0]
-			if events._unique(row):
-				result = _check(doc, row, name, cause, evidence)
-				if result:
-					envelope = args + ["route-v1", name, cause, evidence, result[0]]
+		try:
+			selected = _select(doc, cause, name, rules)
+		except AdapterUnavailable:
+			# No verified snapshot exists. Never bind a later chain on retry.
+			recurrence.store(receipt, None, failed=True)
+			frappe.log_error(title="Event routing", message="Verification unavailable during capture: " + receipt)
+			continue
+		if selected:
+			row, evidence, result = selected
+			envelope = envelopes[row.name] + [
+				"route-v2", name, cause, evidence, result[0], _signature(by_type[typ])
+			]
 		if recurrence.store(receipt, envelope):
 			pending.append(receipt)
 	return pending
@@ -112,10 +170,10 @@ def _check(doc, row, name, cause, evidence):
 				ref = EventSourceRef(name, token)
 				if provider.verify(doc, row.source_event, cause, ref, source) is not True:
 					return
-		except frappe.QueryDeadlockError:
+		except (frappe.QueryDeadlockError, frappe.PermissionError):
 			raise
 		except Exception:
-			return
+			raise AdapterUnavailable("Event source verification failed") from None
 		try:
 			payload = events._eligible_payload(row, source)
 		except JSONDecodeError:
@@ -178,14 +236,32 @@ def _wait(source, row, values):
 	return doc.name, doc.prozess_version, task.name, task.wait_generation, step.wait_when, payload
 
 
-def dispatch(doc, row, binding):
+@_private_checks()
+def dispatch(doc, row, binding, parent):
 	from . import deadlines, events
 
-	if len(binding) != 5 or binding[0] != "route-v1":
+	if len(binding) != 6 or binding[0] != "route-v2":
 		return
-	_, name, cause, evidence, state = binding
-	result = _check(doc, row, name, cause, evidence)
-	if not result or state != result[0]:
+	_, name, cause, evidence, state, signature = binding
+	rows = [r for r in parent.triggers if r.event_source_key
+		and r.source_doctype == doc.doctype and r.source_event == row.source_event]
+	if _signature(rows) != signature:
+		return
+	rules = []
+	try:
+		for candidate in rows:
+			resolved = _resolve(doc, row.source_event, candidate)
+			if resolved:
+				doctype, current, refs = resolved
+				if current == cause and name in refs and doctype == adapter(row).source_doctype:
+					rules.append((candidate, sorted(refs[name])))
+	except (InvalidReference, frappe.PermissionError):
+		return
+	selected = _select(doc, cause, name, rules)
+	if not selected:
+		return
+	chosen, proofs, result = selected
+	if chosen.name != row.name or proofs != evidence or result[0] != state:
 		return
 	_, source, payload, target = result
 	if row.event_action == "wake":

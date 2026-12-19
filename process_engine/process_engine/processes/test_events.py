@@ -709,6 +709,7 @@ class TestEvents(TestCase):
 		self.links *= 2
 		first, = self.route("inspection")
 		delayed, = self.route("late")
+		self.cause = "inspection"
 		a, b = self.race(first, first)
 		child = a[1] or b[1]
 		self.assertEqual(automatic._locked(child).previous_instance, self.root)
@@ -716,6 +717,7 @@ class TestEvents(TestCase):
 		self.close_instance(child)
 		self.route("while-open", 0)
 		self.route("inspection", 0)
+		self.cause = "late"
 		self.assertIsNone(events.execute(delayed))
 		for cause in ("new", "another"):
 			job, = self.route(cause)
@@ -727,7 +729,12 @@ class TestEvents(TestCase):
 		job, = self.route("outage")
 		self.proof = "outage"
 		self.assertIsNone(events.execute(job))
+		self.assertEqual(frappe.db.get_value(events.OUTBOX, job, ["consumed", "failed"]), (0, 0))
 		self.proof = True
+		self.queue.reset_mock()
+		events.sweep()
+		self.queue.assert_any_call(job)
+		self.assertTrue(events.execute(job))
 		self.route("outage", 0)
 
 	def test_shipment_confirmation_wait_binding(self):
@@ -736,11 +743,15 @@ class TestEvents(TestCase):
 		first, = self.route("confirmed")
 		second, = self.route("second")
 		delayed, = self.route("late")
-		self.race(first, second)
+		self.cause = "confirmed"
+		self.race(first, first)
+		self.cause = "second"
+		self.assertIsNone(events.execute(second))
 		deadlines.wake(self.root, "audit", {"received": 1})
 		self.close_instance(self.root)
 		other = self.new_route_instance(self.source)
 		frappe.db.commit()
+		self.cause = "late"
 		self.assertIsNone(events.execute(delayed))
 		self.route("confirmed", 0)
 		self.route("second", 0)
@@ -819,6 +830,7 @@ class TestEvents(TestCase):
 		frappe.share.add("Note", self.source.name, user)
 		frappe.db.commit()
 		self.assertIsNone(events.execute(revoked))
+		self.cause = "mixed"
 		self.assertTrue(events.execute(job))
 		frappe.db.commit()
 		self.route("mixed", 0)
@@ -951,3 +963,91 @@ class TestEvents(TestCase):
 		child = automatic._locked(events.execute(job))
 		self.assertEqual(child.previous_instance, self.root)
 		self.assertEqual(json.loads(child.payload_json)["subject"], self.source.content)
+
+	def test_worker_rechecks_cause_and_all_proofs(self):
+		self.routed()
+		before = frappe.utils.get_datetime(self.signal_doc.modified)
+		for cause, extra in (("changed", None), ("conflict", EventSourceRef("another", "line-1")),
+			("additional", EventSourceRef(self.source.name, "line-2"))):
+			job, = self.route(cause)
+			if extra:
+				self.links.append(extra)
+			else:
+				self.cause = "newer"
+			self.assertIsNone(events.execute(job))
+			self.assertEqual(frappe.db.get_value(events.OUTBOX, job, "consumed"), 1)
+			self.links = self.links[:1]
+			self.assertEqual(frappe.get_doc("ToDo", self.signal_doc.name).modified, before)
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 1)
+
+	def test_routed_capture_requires_producer_read(self):
+		from . import routing
+
+		self.routed()
+		user = self.insert({"doctype": "User", "email": self.key + "@example.com",
+			"first_name": "Reader", "send_welcome_email": 0, "user_type": "Website User"})
+		frappe.share.add("Note", self.source.name, user.name)
+		frappe.db.commit()
+		frappe.set_user(user.name)
+		try:
+			self.assertFalse(frappe.has_permission("ToDo", "read", doc=self.signal_doc))
+			with patch.object(routing, "_resolve") as resolve:
+				self.route("private", 0)
+				resolve.assert_not_called()
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_paired_actions_are_exclusive_and_cannot_switch(self):
+		self.routed(wake=True)
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.append("triggers", {"key": self.key + "_next", "source_doctype": "ToDo",
+			"button_label": "Review", "source_event": "on_update", "event_action": "follow_up",
+			"previous_type": self.key, "event_cause_key": self.key, "event_source_key": self.key})
+		typ.save()
+		frappe.db.commit()
+		delayed, = self.route("delayed")
+		job, = self.route("open")
+		self.assertEqual(events.execute(job), self.root)
+		self.route("no-open-wait", 0)
+		deadlines.wake(self.root, "audit", {"received": 1})
+		self.close_instance(self.root)
+		self.cause = "delayed"
+		self.assertIsNone(events.execute(delayed))
+		self.route("open", 0)
+		self.route("no-open-wait", 0)
+		job, = self.route("closed")
+		child = automatic._locked(events.execute(job))
+		self.assertEqual(child.previous_instance, self.root)
+		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 2)
+		self.route("closed", 0)
+		self.assertFalse(any(r.erfuellt for r in child.aufgaben))
+
+	def test_capture_verification_outage_is_recorded(self):
+		self.routed()
+		self.proof = "outage"
+		with patch.object(frappe, "log_error") as log:
+			self.route("unavailable", 0)
+			log.assert_called_once()
+		receipt, = self.receipts
+		self.assertEqual(frappe.db.get_value(events.OUTBOX, receipt, "failed"), 1)
+		self.assertEqual(frappe.db.get_value(events.OUTBOX, receipt, "event_args"), "[]")
+
+	def test_resolution_outage_retries_original_binding(self):
+		from dataclasses import replace
+		from . import ProcessPluginRegistry
+
+		self.routed(wake=True)
+		job, = self.route("retry")
+		registry = ProcessPluginRegistry._event_sources
+		original = registry[self.key]
+
+		def unavailable(*args):
+			raise RuntimeError("Unavailable")
+
+		registry[self.key] = replace(original, resolve=unavailable)
+		self.assertIsNone(events.execute(job))
+		frappe.db.commit()
+		self.assertEqual(frappe.db.get_value(events.OUTBOX, job, ["consumed", "failed"]), (0, 0))
+		registry[self.key] = original
+		self.assertEqual(events.execute(job), self.root)
+		self.assertIsNone(events.execute(job))

@@ -80,7 +80,7 @@ def reserve(source, receipt, rules):
 	return store(receipt, args)
 
 
-def store(receipt, args):
+def store(receipt, args, *, failed=False):
 	from .events import OUTBOX
 
 	# Insert first: locking a missing primary key creates conflicting gap locks.
@@ -96,7 +96,7 @@ def store(receipt, args):
 	if frappe.db.get_value(OUTBOX, receipt, "event_args", for_update=True) != marker:
 		return
 	if not args:
-		consume(receipt)
+		consume(receipt, failed=failed)
 		return
 	frappe.db.set_value(OUTBOX, receipt, {
 		"event_args": json.dumps(args), "consumed": 0,
