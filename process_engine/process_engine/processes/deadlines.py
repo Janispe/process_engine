@@ -1,10 +1,15 @@
 """Local, transactional date-based waits on the instance's pinned definition."""
 
 import json
+import time
+from contextvars import ContextVar
 from datetime import date, timedelta
 from functools import partial
+from random import uniform
+from uuid import uuid4
 
 import frappe
+from rq import get_current_job
 from frappe import _
 from frappe.utils import getdate, now_datetime
 
@@ -316,9 +321,14 @@ def _due(row):
 	)
 
 
+_JOB = f"{__name__}.execute"
+_RUNNING = ContextVar("deadline_running", default=False)
+_ATTEMPTS = 3
+
+
 def _enqueue(name, row_name, generation):
 	try:
-		frappe.enqueue("process_engine.process_engine.processes.deadlines.execute",
+		frappe.enqueue(_JOB,
 			name=name, row_name=row_name, generation=generation)
 	except Exception:
 		frappe.logger().warning("Could not enqueue wait %s", row_name)
@@ -454,9 +464,8 @@ def _verify_completion(name, row_name, version, generation, *, event=False):
 		frappe.throw(_("Freigabe, Termin oder Bedingung hat sich beim Speichern geändert."))
 
 
-@events.process_work
-def execute(name, row_name, generation):
-	"""One locked save. The queue worker commits successful checks."""
+def _attempt(name, row_name, generation):
+	"""Read everything again under lock, including the original actor."""
 	locked = _locked(name, row_name)
 	if not locked:
 		return
@@ -482,9 +491,100 @@ def execute(name, row_name, generation):
 		if completing:
 			_verify_completion(name, row_name, version, generation)
 		return True
-	except Exception:
-		# Discard ToDo updates and after-commit jobs registered during the save.
-		frappe.db.rollback()
-		raise
 	finally:
 		frappe.set_user(worker)
+
+
+def _conflict(error):
+	# Only unwrap Frappe's query exceptions, never a business exception's context.
+	if isinstance(error, (frappe.QueryDeadlockError, frappe.QueryTimeoutError)):
+		error = error.__cause__ or (error.args and error.args[0])
+	return (
+		frappe.db.db_type == "mariadb"
+		and isinstance(error, (frappe.db.OperationalError, frappe.db.InternalError))
+		and bool(error.args) and error.args[0] in (1020, 1205, 1213)
+	)
+
+
+def _callbacks():
+	db = frappe.db
+	yield from (db.before_commit, db.after_commit, db.before_rollback, db.after_rollback)
+	job = getattr(frappe.local, "job", None)
+	if job:
+		yield job.after_job
+
+
+def _owns_transaction(name, row_name, generation):
+	job = getattr(frappe.local, "job", None)
+	rq = get_current_job()
+	return (
+		not _RUNNING.get() and job and rq
+		and rq.func_name == "frappe.utils.background_jobs.execute_job"
+		and rq.kwargs.get("is_async") is True
+		and rq.kwargs.get("method") == job.method == _JOB
+		and rq.kwargs.get("kwargs") is job.kwargs
+		and job.kwargs == dict(name=name, row_name=row_name, generation=generation)
+		and rq.kwargs.get("user") == job.user == frappe.session.user
+		and not frappe.db._disable_transaction_control
+		and not frappe.db.transaction_writes
+		and not any(manager._functions for manager in _callbacks())
+	)
+
+
+def _embedded(name, row_name, generation):
+	"""A savepoint alone does not undo callback registrations in Frappe."""
+	db = frappe.db
+	point = "deadline_" + uuid4().hex
+	callbacks = [(manager, manager._functions.copy()) for manager in _callbacks()]
+	writes = db.transaction_writes
+	db.savepoint(point)
+	try:
+		result = _attempt(name, row_name, generation)
+	except Exception as error:
+		for manager, pending in callbacks:
+			manager._functions = pending
+		try:
+			db.rollback(save_point=point)
+			db.release_savepoint(point)
+		except Exception as cleanup:
+			# A deadlock victim can already have lost the entire transaction.
+			raise error from cleanup
+		finally:
+			# Frappe also resets this counter on ROLLBACK TO SAVEPOINT.
+			db.transaction_writes = writes
+		raise
+	db.release_savepoint(point)
+	return result
+
+
+def _pause(attempt):
+	time.sleep(uniform(0.05, 0.1) * attempt)
+
+
+@events.process_work
+def execute(name, row_name, generation):
+	"""Only the standalone queue job can restart. Frappe commits on success."""
+	owned = _owns_transaction(name, row_name, generation)
+	token = _RUNNING.set(True)
+	try:
+		if not owned:
+			return _embedded(name, row_name, generation)
+		for attempt in range(1, _ATTEMPTS + 1):
+			try:
+				return _attempt(name, row_name, generation)
+			except Exception as error:
+				# after_job runs even on terminal failure, outside DB rollback.
+				frappe.local.job.after_job.reset()
+				if not _conflict(error):
+					raise
+				if attempt == _ATTEMPTS:
+					# Frappe recursively retries raw InternalError without the job user.
+					if isinstance(error, frappe.db.InternalError):
+						wrapper = frappe.QueryTimeoutError if error.args[0] == 1205 else frappe.QueryDeadlockError
+						raise wrapper(error) from error
+					raise
+				frappe.db.rollback()
+				frappe.local.request_cache.clear()
+				_pause(attempt)
+	finally:
+		_RUNNING.reset(token)
