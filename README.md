@@ -249,6 +249,8 @@ Register through `process_engine_runtimes`. Use stable callables and bump
 the adapter version whenever the meaning of the proof or cause changes.
 The trigger DocType is the event producer. The adapter's source DocType
 is the existing process source and supplies `src` for mapping and conditions.
+Enter source-relative paths directly in the Input Mapping JSON field.
+The producer field picker is disabled for routed events.
 No related-document mode is available for `start` or Desk buttons.
 
 The cause is a stable nonempty string unique per occurrence on the producer.

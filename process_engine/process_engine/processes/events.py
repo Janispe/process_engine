@@ -118,7 +118,7 @@ def capture(doc, method):
 	rows = frappe.get_all(TRIGGER, filters={
 		"parenttype": "Prozess Typ", "parentfield": "triggers",
 		"source_doctype": doc.doctype, "source_event": method,
-	}, fields=["parent", "name", "modified", "button_label", *RULE_FIELDS])
+	}, fields=["parent", "name", "button_label", *RULE_FIELDS])
 	if not rows or not frappe.has_permission(doc.doctype, "read", doc=doc, user=actor):
 		return
 	candidates = []

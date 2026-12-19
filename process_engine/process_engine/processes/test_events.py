@@ -901,3 +901,53 @@ class TestEvents(TestCase):
 		current = self.queue.call_args.args[0]
 		self.receipts.add(current)
 		self.assertEqual(automatic._locked(events.execute(current)).previous_instance, self.root)
+
+	def test_routed_job_survives_sibling_desk_change(self):
+		self.routed()
+		job, = self.route("desk")
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[1].button_label = "Revised"
+		typ.save()
+		frappe.db.commit()
+		self.assertTrue(events.execute(job))
+
+	def test_independent_type_survives_failed_resolver(self):
+		from . import ProcessPluginRegistry
+
+		self.routed()
+
+		def unavailable(*args):
+			raise RuntimeError("Unavailable")
+
+		key = self.key + "_broken"
+		ProcessPluginRegistry.register_event_source(key, trigger_doctype="ToDo",
+			source_doctype="Note", resolve=unavailable, verify=lambda *args: True, version="1")
+		self.insert({"doctype": "Prozess Typ", "name1": key, "label": "Independent",
+			"is_active": 1, "default_process_type": "Beide",
+			"triggers": [{"key": key, "button_label": "Review", "source_doctype": "ToDo",
+				"source_event": "on_update", "event_action": "follow_up", "previous_type": self.key,
+				"event_cause_key": self.key, "event_source_key": key}]})
+		frappe.db.commit()
+		job, = self.route("independent")
+		self.assertTrue(events.execute(job))
+		self.route("independent", 0)
+
+	def test_invalid_rendered_json_is_local_to_one_target(self):
+		self.routed()
+		other = self.insert({"doctype": "Note", "title": self.key + "_other", "content": 'a"b'})
+		self.close_instance(self.new_route_instance(other))
+		self.links.append(EventSourceRef(other.name, "line-2"))
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].payload_template = '{"subject":"{{ src.content }}"}'
+		typ.save()
+		frappe.db.commit()
+		self.queue.reset_mock()
+		self.cause = "render"
+		self.signal_doc.save()
+		frappe.db.commit()
+		self.queue.assert_called_once()
+		job = self.queue.call_args.args[0]
+		self.route("render", 0)
+		child = automatic._locked(events.execute(job))
+		self.assertEqual(child.previous_instance, self.root)
+		self.assertEqual(json.loads(child.payload_json)["subject"], self.source.content)

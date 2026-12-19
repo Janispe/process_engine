@@ -27,6 +27,10 @@ frappe.ui.form.on("Prozess Trigger Definition", {
 });
 
 function _open_trigger_mapping_dialog(frm, row) {
+	if (row.event_source_key) {
+		frappe.msgprint(__("Bitte das Input-Mapping direkt als JSON bearbeiten. Feldpfade beziehen sich auf die zugeordnete Prozessquelle."));
+		return;
+	}
 	const source = (row.source_doctype || "").trim();
 	if (!source) {
 		frappe.msgprint(__("Bitte zuerst den Quell-Doctype der Trigger-Zeile setzen."));

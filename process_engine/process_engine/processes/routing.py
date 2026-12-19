@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
+from json import JSONDecodeError
 
 import frappe
 from frappe import _
@@ -59,6 +60,7 @@ def capture(doc, method, candidates):
 	if not doc.has_permission("read"):
 		return []
 	groups = defaultdict(list)
+	blocked_types = set()
 	for row, args in candidates:
 		try:
 			provider = adapter(row)
@@ -69,8 +71,9 @@ def capture(doc, method, candidates):
 		except frappe.QueryDeadlockError:
 			raise
 		except Exception:
-			# Never expose a reference or choose another rule after a resolver failure.
-			return []
+			# Only rules for this type can overlap the failed resolution.
+			blocked_types.add(row.parent)
+			continue
 		for name, evidence in refs.items():
 			key = (provider.source_doctype, name, row.parent, cause)
 			groups[key].append((row, args, sorted(evidence)))
@@ -78,6 +81,8 @@ def capture(doc, method, candidates):
 	pending = []
 	for key, rules in sorted(groups.items()):
 		doctype, name, typ, cause = key
+		if typ in blocked_types:
+			continue
 		receipt = "repeat-" + digest("route-v1", doc.doctype, doc.name, doctype, name, typ, cause)
 		if frappe.db.get_value(events.OUTBOX, receipt, "name"):
 			continue
@@ -111,7 +116,10 @@ def _check(doc, row, name, cause, evidence):
 			raise
 		except Exception:
 			return
-		payload = events._eligible_payload(row, source)
+		try:
+			payload = events._eligible_payload(row, source)
+		except JSONDecodeError:
+			return
 		if payload is None:
 			return
 		if row.event_action == "wake":
@@ -122,7 +130,7 @@ def _check(doc, row, name, cause, evidence):
 			return
 		state = digest(provider.version, doc.creation, doc.docstatus, doc.modified,
 			source.doctype, source.name, source.creation, source.docstatus, source.modified,
-			row.modified, payload, target)
+			payload, target)
 		return state, source, payload, target
 	except (frappe.DoesNotExistError, frappe.PermissionError, frappe.ValidationError):
 		return None
