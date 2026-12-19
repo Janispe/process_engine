@@ -42,7 +42,7 @@ class TestDeadlines(TestCase):
 		self.created.append((doc.doctype, doc.name))
 		return doc
 
-	def fixture(self, payment=False, relative=False, reference=None, backend="local", hook=None, flag=False, reopen=False):
+	def fixture(self, payment=False, relative=False, reference=None, backend="local", hook=None, flag=False, reopen=False, creation=False):
 		key = "wait_" + uuid4().hex[:12]
 		if hook:
 			restore = patch.dict(ProcessPluginRegistry._update_hooks, {key: hook})
@@ -72,6 +72,8 @@ class TestDeadlines(TestCase):
 			restore.start()
 			self.addCleanup(restore.stop)
 			ProcessPluginRegistry.register_wait_checker(typ.name, "check", lambda doc: {"ready": self.ready})
+		if creation:
+			wait.update(deadline_source="", deadline_reference="", default_faelligkeit_tage=5)
 		if relative:
 			wait.update(deadline_source="predecessor", deadline_reference=reference, default_faelligkeit_tage=2)
 			for parent in ("first", "second"):
@@ -395,7 +397,7 @@ class TestDeadlines(TestCase):
 		doc.payload_set("amount", 20)
 		doc.save()
 		self.assertEqual(row.wait_state, "waiting")
-		self.action("cancel_wait", confirm=1)
+		self.action("cancel_wait", confirm=1, wait_generation=row.wait_generation)
 		doc = self.load()
 		self.assertFalse(deadlines.recheck_wait(doc))
 		self.assertEqual(doc.aufgaben[0].wait_state, "cancelled")
@@ -477,3 +479,92 @@ class TestDeadlines(TestCase):
 			doc.save()
 		frappe.db.rollback()
 		self.assertTrue(self.load().aufgaben[0].erfuellt)
+
+	def test_stale_dialog_and_creation_deadline(self):
+		doc = self.fixture(reopen=True, creation=True)
+		row = doc.aufgaben[0]
+		original = add_days(today(), 5)
+		self.assertEqual(str(row.faellig_am), original)
+		self.action("reschedule", due=add_days(today(), 12), wait_generation=row.wait_generation)
+		row = self.load().aufgaben[0]
+		self.assertEqual(str(row.faellig_am), add_days(today(), 12))
+		stale = row.wait_generation
+		self.assertEqual(self.release(stale), doc.name)
+		doc = self.load()
+		self.ready = 0
+		deadlines.recheck_wait(doc)
+		doc.save()
+		generation = doc.aufgaben[0].wait_generation
+		for action, values in (("cancel_wait", {"confirm": 1}), ("reschedule", {"due": today()})):
+			with self.assertRaises(frappe.ValidationError):
+				self.action(action, wait_generation=stale, **values)
+			with self.assertRaises(frappe.ValidationError):
+				self.action(action, **values)
+			current = self.load().aufgaben[0]
+			self.assertEqual((current.wait_state, current.wait_generation), ("waiting", generation))
+			self.assertEqual(str(current.faellig_am), original)
+			todo = frappe.get_doc("ToDo", current.todo)
+			self.assertEqual((todo.status, str(todo.date)), ("Open", original))
+
+	def test_reopen_preserves_predecessor_anchor(self):
+		doc = self.fixture(reopen=True, relative=True, reference="first")
+		for parent in doc.aufgaben[2:]:
+			parent.status = "Erledigt"
+		doc.save()
+		row = doc.aufgaben[0]
+		self.assertEqual(str(row.deadline_anchor), today())
+		self.action("reschedule", due=add_days(today(), 12), wait_generation=row.wait_generation)
+		self.assertEqual(self.release(self.load().aufgaben[0].wait_generation), doc.name)
+		self.ready = 0
+		doc = self.load()
+		with patch.object(deadlines, "getdate", side_effect=lambda d=None: getdate(d or add_days(today(), 1))):
+			deadlines.recheck_wait(doc)
+			doc.save()
+		row = self.load().aufgaben[0]
+		self.assertEqual(str(row.deadline_anchor), today())
+		self.assertEqual(str(row.faellig_am), add_days(today(), 2))
+		self.assertEqual(str(frappe.db.get_value("ToDo", row.todo, "date")), add_days(today(), 2))
+
+	def test_normalized_terminal_references(self):
+		self.fixture(reopen=True)
+		for table, values in (
+			("schritt_io", {"step_key": "finish", "kind": "step_input", "target": "check "}),
+			("schritt_io", {"step_key": " check", "kind": "payload_output ", "target": "ready"}),
+			("schritt_kanten", {"step_key": "finish", "depends_on_step_key": " check "}),
+		):
+			ref = self.version.append(table, values)
+			with self.assertRaises(frappe.ValidationError):
+				deadlines.validate_definition(self.version)
+			self.version.remove(ref)
+		self.version.schritte[1].parent_step_key = " check "
+		with self.assertRaises(frappe.ValidationError):
+			deadlines.validate_definition(self.version)
+
+	def test_checkers_on_two_pinned_versions(self):
+		first = self.fixture(reopen=True)
+		key = duplicate_version(self.version.name)
+		self.created.append(("Prozess Version", key))
+		version = frappe.get_doc("Prozess Version", key)
+		version.schritte[0].step_key = "confirm"
+		version.schritt_io[0].step_key = "confirm"
+		version.save()
+		activate_version(key)
+		second = self.insert({"doctype": automatic.INSTANCE, "prozess_typ": first.prozess_typ,
+			"prozess_version": key, "orchestrator_backend": "local", "payload_json": first.payload_json})
+		second = automatic.start(second.name)
+		confirmed = 1
+		ProcessPluginRegistry.register_wait_checker(first.prozess_typ, "confirm", lambda doc: {"ready": confirmed})
+		for instance, step in ((first, "check"), (second, "confirm")):
+			self.assertEqual(deadlines.wake(instance.name, step, {"ready": 1},
+				expected_generation=instance.aufgaben[0].wait_generation), instance.name)
+		self.ready = 0
+		for instance, expected in ((first, "waiting"), (second, "done")):
+			doc = automatic._locked(instance.name)
+			self.assertTrue(deadlines.recheck_wait(doc))
+			doc.save()
+			self.assertEqual(doc.aufgaben[0].wait_state, expected)
+		confirmed = 0
+		doc = automatic._locked(second.name)
+		deadlines.recheck_wait(doc)
+		doc.save()
+		self.assertEqual(doc.aufgaben[0].wait_state, "waiting")

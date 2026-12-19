@@ -29,3 +29,21 @@ test("wait actions preserve unsaved input before opening and submitting", async 
 	assert.equal(calls, 1);
 	assert.equal(notices, 2);
 });
+
+test("wait dialog binds the confirmation to the displayed generation", async () => {
+	let submit, request;
+	const frm = { doc: { name: "sample" }, is_dirty: () => false, reload_doc() {} };
+	const frappe = {
+		ui: { form: { on() {} } },
+		async call({ args }) { request = args; return { message: { fields: [] } }; },
+		prompt(fields, callback) { submit = callback; },
+	};
+	const context = { frappe, __: (text) => text };
+	const script = require.resolve("../process_engine/process_engine/doctype/prozess_instanz/prozess_instanz.js");
+	vm.runInNewContext(readFileSync(script, "utf8"), context);
+	const row = { name: "row", wait_generation: 3 };
+	await context._pe_wait_dialog(frm, row, { key: "cancel_wait" });
+	row.wait_generation = 5;
+	await submit({ confirm: 1 });
+	assert.deepEqual(JSON.parse(request.payload_json).user_values, { confirm: 1, wait_generation: 3 });
+});

@@ -41,14 +41,14 @@ def validate_definition(version):
 	reopen = [s for s in version.schritte or [] if s.reopen_on_false]
 	if reopen:
 		step = reopen[0]
-		key = step.step_key
+		key = (step.step_key or "").strip()
 		if len(reopen) != 1 or step.task_type != WAIT or not step.wait_when:
 			frappe.throw(_("Nur eine bedingte Wiedervorlage kann erneut geöffnet werden."))
 		if (
-			any(s.parent_step_key == key for s in version.schritte)
-			or any(e.depends_on_step_key == key for e in version.schritt_kanten or [])
-			or any((p.kind == "step_input" and p.target == key)
-				or (p.kind == "payload_output" and p.step_key == key) for p in version.schritt_io or [])
+			any((s.parent_step_key or "").strip() == key for s in version.schritte)
+			or any((e.depends_on_step_key or "").strip() == key for e in version.schritt_kanten or [])
+			or any(((p.kind or "").strip() == "step_input" and (p.target or "").strip() == key)
+				or ((p.kind or "").strip() == "payload_output" and (p.step_key or "").strip() == key) for p in version.schritt_io or [])
 		):
 			frappe.throw(_("Wiederholbare Wiedervorlagen erlauben keine Folgeschritte oder Ausgaben."))
 	for step in version.schritte or []:
@@ -124,6 +124,11 @@ def _date(value):
 
 def _due_date(engine, doc, step, row, payload):
 	if not step.deadline_source:
+		if step.reopen_on_false:
+			# Keep the original creation-relative date even across overrides.
+			if not row.deadline_anchor and not row.wait_override:
+				row.deadline_anchor = row.faellig_am
+			return row.wait_override or row.deadline_anchor
 		return getdate(row.wait_override or row.faellig_am) if row.wait_override or row.faellig_am else None
 	if step.deadline_source == "payload":
 		raw = payload.get(step.deadline_reference)
@@ -164,17 +169,13 @@ def _other_open_wait(doc, row):
 	)
 
 
-def _binding(doc):
+def _facts(doc, step):
 	from .engine import ProcessPluginRegistry
 
-	return ProcessPluginRegistry._wait_checkers.get(doc.prozess_typ)
-
-
-def _facts(doc, step):
-	binding = _binding(doc)
-	if not binding or binding[0] != step.step_key:
+	checker = ProcessPluginRegistry._wait_checkers.get((doc.prozess_typ, step.step_key.strip()))
+	if not checker:
 		frappe.throw(_("Keine passende Prüfung für die Wiedervorlage registriert."))
-	values = binding[1](doc)
+	values = checker(doc)
 	if values is None:
 		return None
 	_group, rules = conditions.parse(step.wait_when)
@@ -229,7 +230,7 @@ def _reopen(doc, row, step):
 	if values is None or conditions.matches(conditions.parse(step.wait_when), {}, values):
 		return False
 	row.wait_inputs = _inputs(step, values)
-	row.wait_override = row.faellig_am = row.deadline_anchor = None
+	row.wait_override = row.faellig_am = None
 	row.erfuellt, row.erfuellt_am, row.erfuellt_von = 0, None, None
 	row.status, row.wait_state, row.wait_pending = "Offen", "blocked", 0
 	row.wait_generation += 1
@@ -366,6 +367,10 @@ def change(name, row_name, action, values):
 		frappe.throw(_("Wiedervorlage ist nicht offen."))
 	doc, row, step = locked
 	automatic._authorize(doc, frappe.session.user)
+	if step.reopen_on_false:
+		generation = values.get("wait_generation")
+		if type(generation) is not int or generation != row.wait_generation:
+			frappe.throw(_("Wiedervorlage wurde geändert. Bitte neu laden."))
 	if action == "cancel_wait" and values.get("confirm"):
 		row.wait_state = "cancelled"
 		row.faellig_am = row.wait_override = None
