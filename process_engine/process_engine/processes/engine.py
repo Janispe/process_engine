@@ -137,7 +137,36 @@ def get_process_runtime_config(doctype: str) -> ProcessRuntimeConfig | None:
 # komplexe Domain-Logik in JSONLogic ausgedrueckt werden muss.
 
 
+@dataclass(frozen=True)
+class EventSourceRef:
+	name: str
+	evidence: str
+
+
+@dataclass(frozen=True)
+class _EventSource:
+	trigger_doctype: str
+	source_doctype: str
+	resolve: Callable
+	verify: Callable
+	version: str
+
+
 class ProcessPluginRegistry:
+	_event_sources: dict[str, _EventSource | None] = {}
+
+	@classmethod
+	def register_event_source(cls, key: str, *, trigger_doctype: str, source_doctype: str,
+		resolve: Callable, verify: Callable, version: str) -> None:
+		if not all(isinstance(s, str) and s and s == s.strip()
+			for s in (key, trigger_doctype, source_doctype, version)) or not callable(resolve) or not callable(verify):
+			raise ValueError("Invalid event source registration")
+		adapter = _EventSource(trigger_doctype, source_doctype, resolve, verify, version)
+		if cls._event_sources.setdefault(key, adapter) != adapter:
+			# A hook failure may be caught by runtime loading. Never leave a winner.
+			cls._event_sources[key] = None
+			raise ValueError("Conflicting event source registration")
+
 	_event_causes: dict[str, Callable[[Document, str], str | None]] = {}
 
 	@classmethod

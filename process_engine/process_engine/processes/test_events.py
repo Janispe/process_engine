@@ -10,7 +10,7 @@ from uuid import uuid4
 import frappe
 import frappe.share
 
-from . import automatic, deadlines, events
+from . import EventSourceRef, automatic, deadlines, events
 from .engine import get_runtime_config_for_typ
 from ..definitions.schema import definition, fields
 from ..doctype.prozess_version.prozess_version import activate_version
@@ -649,3 +649,255 @@ class TestEvents(TestCase):
 		self.assertNotEqual(a[0], b[0])
 		self.assertEqual(sum(bool(x) for x in (a[1], b[1])), successes)
 		return a, b
+
+	def routed(self, wake=False):
+		from . import ProcessPluginRegistry
+
+		self.fixture(survey=wake)
+		self.root = events.execute(self.start)
+		if not wake:
+			self.close_instance(self.root)
+		self.receipts = set()
+		self.links = [EventSourceRef(self.source.name, "line-1")]
+		self.cause = None
+		self.proof = True
+		self.signal_doc = self.insert({"doctype": "ToDo", "description": "Review", "status": "Open"})
+		for registry in (ProcessPluginRegistry._event_causes, ProcessPluginRegistry._event_sources):
+			mock = patch.dict(registry)
+			mock.start()
+			self.addCleanup(mock.stop)
+
+		def verify(doc, method, cause, ref, source):
+			if self.proof == "outage":
+				raise RuntimeError("Unavailable")
+			return (self.proof and doc.name == self.signal_doc.name and ref in self.links
+				and source.name == ref.name)
+
+		ProcessPluginRegistry.register_event_cause(self.key, lambda doc, method: self.cause)
+		ProcessPluginRegistry.register_event_source(self.key, trigger_doctype="ToDo", source_doctype="Note",
+			resolve=lambda doc, method, cause: self.links, verify=verify, version="1")
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		row = typ.triggers[-1]
+		row.source_doctype = "ToDo"
+		row.event_source_key = row.event_cause_key = self.key
+		typ.save()
+		data = definition(typ)
+		self.assertEqual(data["triggers"][-1]["event_source_key"], self.key)
+		self.assertEqual(definition(frappe.get_doc({"doctype": typ.doctype, **fields(typ.doctype, data)})), data)
+		frappe.db.commit()
+
+	def route(self, cause, count=1, rollback=False):
+		from .recurrence import digest
+
+		self.queue.reset_mock()
+		self.cause = cause
+		for ref in self.links:
+			self.receipts.add("repeat-" + digest("route-v1", "ToDo", self.signal_doc.name,
+				"Note", ref.name, self.key, cause))
+		events.capture(self.signal_doc, "on_update")
+		self.queue.assert_not_called()
+		if rollback:
+			frappe.db.rollback()
+		else:
+			frappe.db.commit()
+		self.assertEqual(self.queue.call_count, count)
+		return [call.args[0] for call in self.queue.call_args_list]
+
+	def test_equipment_report_repeated_checks(self):
+		self.routed()
+		self.route("inspection", 0, rollback=True)
+		self.links *= 2
+		first, = self.route("inspection")
+		delayed, = self.route("late")
+		a, b = self.race(first, first)
+		child = a[1] or b[1]
+		self.assertEqual(automatic._locked(child).previous_instance, self.root)
+		self.route("while-open", 0)
+		self.close_instance(child)
+		self.route("while-open", 0)
+		self.route("inspection", 0)
+		self.assertIsNone(events.execute(delayed))
+		for cause in ("new", "another"):
+			job, = self.route(cause)
+			next_child = events.execute(job)
+			self.assertEqual(automatic._locked(next_child).previous_instance, child)
+			self.close_instance(next_child)
+			child = next_child
+		self.route("outage", 0, rollback=True)
+		job, = self.route("outage")
+		self.proof = "outage"
+		self.assertIsNone(events.execute(job))
+		self.proof = True
+		self.route("outage", 0)
+
+	def test_shipment_confirmation_wait_binding(self):
+		self.routed(wake=True)
+		self.route("confirmed", 0, rollback=True)
+		first, = self.route("confirmed")
+		second, = self.route("second")
+		delayed, = self.route("late")
+		self.race(first, second)
+		deadlines.wake(self.root, "audit", {"received": 1})
+		self.close_instance(self.root)
+		other = self.new_route_instance(self.source)
+		frappe.db.commit()
+		self.assertIsNone(events.execute(delayed))
+		self.route("confirmed", 0)
+		self.route("second", 0)
+		self.assertFalse(any(r.erfuellt for r in automatic._locked(other).aufgaben))
+		job, = self.route("lost")
+		self.links.clear()
+		self.assertIsNone(events.execute(job))
+		self.route("absent", 0)
+		self.links = [EventSourceRef(
+			self.source.name, "line-2")]
+		job, = self.route("current")
+		self.assertEqual(events.execute(job), other)
+
+	def new_route_instance(self, source):
+		doc = frappe.get_doc({"doctype": automatic.INSTANCE, "prozess_typ": self.key,
+			"quelle_doctype": "Note", "quelle_name": source.name, "orchestrator_backend": "local"}).insert()
+		return automatic.start(doc.name).name
+
+	def routed_targets(self, wake):
+
+		self.routed(wake)
+		other = self.insert({"doctype": "Note", "title": self.key + "_other", "content": "Sample"})
+		second = self.new_route_instance(other)
+		if not wake:
+			self.close_instance(second)
+		frappe.db.commit()
+		self.links += [self.links[0], EventSourceRef(other.name, "line-2")]
+		self.proof = False
+		self.route("ineligible", 0)
+		self.proof = True
+		self.route("ineligible", 0)
+		a, b = self.route("both", 2)
+		self.assertTrue(events.execute(a))
+		self.assertTrue(events.execute(b))
+		frappe.db.commit()
+		self.route("both", 0)
+
+	def test_equipment_report_multiple_assets(self):
+		self.routed_targets(False)
+
+	def test_shipment_confirmation_multiple_orders(self):
+		self.routed_targets(True)
+
+	def test_legacy_rule_digest(self):
+		from hashlib import sha256
+
+		for cause in ("", "existing"):
+			values = ["key", "Note", "on_update", "follow_up", "", "root"]
+			if cause:
+				values.append(cause)
+			row = frappe._dict(key="key", source_doctype="Note", source_event="on_update",
+				event_action="follow_up", previous_type="root", event_cause_key=cause)
+			self.assertEqual(events.rule_digest(row), sha256(json.dumps(values + ["", "", ""]).encode()).hexdigest())
+
+	def mixed_permissions(self, wake):
+		self.routed(wake)
+		other = self.insert({"doctype": "Note", "title": self.key + "_private", "content": "Private"})
+		second = self.new_route_instance(other)
+		if not wake:
+			self.close_instance(second)
+		self.links.append(EventSourceRef(other.name, "line-2"))
+		user, _ = self.make_editor()
+		for doc in (self.source, self.signal_doc):
+			frappe.share.add(doc.doctype, doc.name, user)
+		frappe.db.commit()
+		frappe.set_user(user)
+		try:
+			self.assertFalse(other.has_permission("read"))
+			job, = self.route("mixed")
+			revoked, = self.route("revoked")
+		finally:
+			frappe.set_user("Administrator")
+		frappe.share.remove("Note", self.source.name, user)
+		frappe.db.commit()
+		self.assertIsNone(events.execute(revoked))
+		frappe.share.add("Note", self.source.name, user)
+		frappe.db.commit()
+		self.assertIsNone(events.execute(revoked))
+		self.assertTrue(events.execute(job))
+		frappe.db.commit()
+		self.route("mixed", 0)
+
+	def test_equipment_mixed_permissions(self):
+		self.mixed_permissions(False)
+
+	def test_shipment_mixed_permissions(self):
+		self.mixed_permissions(True)
+
+	def test_unverified_or_changed_route(self):
+		self.routed()
+		self.links.append(EventSourceRef("unrelated", "line-1"))
+		self.route("conflict", 0)
+		self.links.pop()
+		job, = self.route("old")
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].event_source_key = "unregistered.module.function"
+		with self.assertRaises(frappe.ValidationError):
+			typ.save()
+		typ.reload()
+		typ.triggers[-1].payload_template = '{"received":1}'
+		typ.save()
+		frappe.db.commit()
+		self.assertIsNone(events.execute(job))
+
+	def test_wait_generation_and_adapter_version(self):
+		from dataclasses import replace
+		from . import ProcessPluginRegistry
+
+		self.routed(wake=True)
+		old, = self.route("generation")
+		task = next(r for r in automatic._locked(self.root).aufgaben if r.step_key == "reply")
+		frappe.db.set_value(task.doctype, task.name, "wait_generation", task.wait_generation + 1)
+		frappe.db.commit()
+		self.assertIsNone(events.execute(old))
+		job, = self.route("version")
+		registry = ProcessPluginRegistry._event_sources
+		registry[self.key] = replace(registry[self.key], version="2")
+		self.assertIsNone(events.execute(job))
+		self.assertFalse(any(r.erfuellt for r in automatic._locked(self.root).aufgaben))
+
+	def test_persisted_reference_required_after_commit(self):
+		from . import ProcessPluginRegistry
+
+		self.routed()
+
+		def resolve(doc, method, cause):
+			if doc.reference_type == "Note" and doc.reference_name:
+				yield EventSourceRef(doc.reference_name, doc.name)
+
+		def verify(doc, method, cause, ref, source):
+			return ref in resolve(doc, method, cause) and source.name == ref.name
+
+		key = self.key + "_stored"
+		ProcessPluginRegistry.register_event_source(key, trigger_doctype="ToDo",
+			source_doctype="Note", resolve=resolve, verify=verify, version="1")
+		typ = frappe.get_doc("Prozess Typ", self.key)
+		typ.triggers[-1].event_source_key = key
+		typ.save()
+		self.signal_doc.reference_type = "Note"
+		self.signal_doc.reference_name = self.source.name
+		self.cause = "withdrawn"
+		self.queue.reset_mock()
+		self.signal_doc.save()
+		frappe.db.commit()
+		self.queue.assert_called_once()
+		job = self.queue.call_args.args[0]
+		self.receipts.add(job)
+		frappe.db.set_value("ToDo", self.signal_doc.name, "reference_name", None, update_modified=False)
+		frappe.db.commit()
+		self.assertIsNone(events.execute(job))
+		self.signal_doc.reload()
+		self.signal_doc.reference_name = self.source.name
+		self.cause = "restored"
+		self.queue.reset_mock()
+		self.signal_doc.save()
+		frappe.db.commit()
+		self.queue.assert_called_once()
+		current = self.queue.call_args.args[0]
+		self.receipts.add(current)
+		self.assertEqual(automatic._locked(events.execute(current)).previous_instance, self.root)

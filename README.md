@@ -212,6 +212,65 @@ is consumed immediately. The worker rechecks the rule, source, permissions
 and chain under the initiating user. A delayed delivery cannot advance to
 another predecessor. Completed receipts retain only a digest for deduplication.
 
+### Events from related documents
+
+For example, one inspection report may cover several devices. Configure
+`source_doctype=Inspection Report`, `source_event=on_cancel`,
+`event_source_key=inspected_devices` and `event_cause_key=report_cancelled`.
+Use either `wake` with a wait step or `follow_up` with the root type.
+The following example assumes immutable report lines, unique server-issued
+line identifiers, and a report that can be cancelled only once.
+
+```python
+from process_engine.process_engine.processes import EventSourceRef, ProcessPluginRegistry
+
+def cancelled(report, method):
+    if method == "on_cancel" and report.docstatus == 2:
+        return "cancelled"
+
+def devices(report, method, cause):
+    for line in report.devices:
+        yield EventSourceRef(name=line.device, evidence=line.name)
+
+def verified(report, method, cause, ref, device):
+    matches = [line for line in report.devices if line.name == ref.evidence]
+    return (cancelled(report, method) == cause and len(matches) == 1
+            and matches[0].device == ref.name == device.name and bool(device.requires_review))
+
+def register():
+    ProcessPluginRegistry.register_event_cause("report_cancelled", cancelled)
+    ProcessPluginRegistry.register_event_source(
+        "inspected_devices", trigger_doctype="Inspection Report", source_doctype="Device",
+        resolve=devices, verify=verified, version="1",
+    )
+```
+
+Register through `process_engine_runtimes`. Use stable callables and bump
+the adapter version whenever the meaning of the proof or cause changes.
+The trigger DocType is the event producer. The adapter's source DocType
+is the existing process source and supplies `src` for mapping and conditions.
+No related-document mode is available for `start` or Desk buttons.
+
+The cause is a stable nonempty string unique per occurrence on the producer.
+The resolver runs during capture only. Return exact persisted references.
+Each evidence string must identify one relationship unambiguously. Never
+infer links from similarity. Both callbacks must be read-only and check
+access to any intermediate documents they consult. Verification must
+return exactly True for every proof for a target, both during capture
+and after commit as the initiating user. Recheck the event, relationship
+and business eligibility against authoritative data. If cancellation
+removes a link, use independent durable evidence or decline the action.
+The pre-save document alone cannot prove a link to a worker.
+
+One target and process type receive at most one action for the same
+producer and occurrence. Avoid overlapping routes. Ambiguous rules,
+ineligible targets and open successor chains consume their receipts.
+Separate targets are evaluated independently. A queued job is bound to
+the captured document revisions, rule, adapter version, payload and
+specific wait generation or closed predecessor. Newer states require a
+new occurrence. Opaque identifiers are held in the internal outbox until
+consumption. Keep secrets and personal data out of identifiers.
+
 ### Buttons on saved Desk forms
 
 As System Manager, open **Prozess Typ → Trigger** on an active type with a

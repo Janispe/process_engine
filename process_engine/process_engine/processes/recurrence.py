@@ -17,7 +17,7 @@ def provider(row):
 
 	ensure_process_runtimes_registered()
 	fn = ProcessPluginRegistry._event_causes.get(row.event_cause_key)
-	if row.event_action != "follow_up" or not callable(fn):
+	if not callable(fn) or not (row.event_action == "follow_up" or (row.event_action == "wake" and row.get("event_source_key"))):
 		frappe.throw(_("Ungültiger Anlass-Provider für Trigger {0}.").format(row.key))
 	return fn
 
@@ -74,6 +74,15 @@ def reserve(source, receipt, rules):
 	if len(matches) == 1:
 		row, args, payload = matches[0]
 		previous = tip(source, row)
+	if not previous:
+		return store(receipt, None)
+	args.extend([previous, digest(payload)])
+	return store(receipt, args)
+
+
+def store(receipt, args):
+	from .events import OUTBOX
+
 	# Insert first: locking a missing primary key creates conflicting gap locks.
 	# Hash-autoname db_insert would retry a duplicate with a different name.
 	marker = uuid4().hex
@@ -86,10 +95,9 @@ def reserve(source, receipt, rules):
 	)
 	if frappe.db.get_value(OUTBOX, receipt, "event_args", for_update=True) != marker:
 		return
-	if not previous:
+	if not args:
 		consume(receipt)
 		return
-	args.extend([previous, digest(payload)])
 	frappe.db.set_value(OUTBOX, receipt, {
 		"event_args": json.dumps(args), "consumed": 0,
 	}, update_modified=False)

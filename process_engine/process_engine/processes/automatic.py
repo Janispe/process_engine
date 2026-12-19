@@ -64,7 +64,7 @@ def enabled(engine, doc, row):
 	return bool(step and step.get("automatisch"))
 
 
-def _authorize(doc, actor):
+def _authorize_actor(actor):
 	if not actor or actor == "Guest" or actor != frappe.session.user:
 		raise frappe.PermissionError
 	if not frappe.db.get_value("User", actor, "enabled", for_update=True):
@@ -75,6 +75,10 @@ def _authorize(doc, actor):
 		raise frappe.PermissionError
 	# A long-lived worker may still have the roles from the previous attempt.
 	frappe.clear_cache(user=actor)
+
+
+def _authorize(doc, actor):
+	_authorize_actor(actor)
 	doc.check_permission("write")
 
 

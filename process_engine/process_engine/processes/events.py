@@ -8,7 +8,7 @@ from hashlib import sha256
 import frappe
 from frappe import _
 
-from . import conditions, recurrence
+from . import conditions, recurrence, routing
 
 _PROCESS = ContextVar("process_work", default=False)
 _INSERT = object()
@@ -17,7 +17,7 @@ OUTBOX = "Prozess Ereignis"
 TRIGGER = "Prozess Trigger Definition"
 RULE_FIELDS = (
 	"key", "source_doctype", "source_event", "event_action", "wait_step", "previous_type",
-	"event_cause_key", "payload_template", "input_mapping_json", "visibility_when",
+	"event_cause_key", "event_source_key", "payload_template", "input_mapping_json", "visibility_when",
 )
 JOB = "process_engine.process_engine.processes.events.execute"
 
@@ -38,7 +38,7 @@ def process_work(fn):
 def rule_digest(row):
 	# A parent save also touches unrelated child timestamps.
 	values = [row.get(field) or "" for field in RULE_FIELDS
-		if field != "event_cause_key" or row.get(field)]
+		if field not in ("event_cause_key", "event_source_key") or row.get(field)]
 	return sha256(json.dumps(values).encode()).hexdigest()
 
 
@@ -61,6 +61,8 @@ def reserved_pairs(exclude_type=None, *, exclude_row=None):
 
 def validate_trigger(row):
 	action = row.event_action
+	if row.get("event_source_key"):
+		routing.adapter(row)
 	if row.get("event_cause_key"):
 		recurrence.provider(row)
 	if not row.source_event and not (action or row.wait_step or row.previous_type):
@@ -116,13 +118,17 @@ def capture(doc, method):
 	rows = frappe.get_all(TRIGGER, filters={
 		"parenttype": "Prozess Typ", "parentfield": "triggers",
 		"source_doctype": doc.doctype, "source_event": method,
-	}, fields=["parent", "name", "button_label", *RULE_FIELDS])
+	}, fields=["parent", "name", "modified", "button_label", *RULE_FIELDS])
 	if not rows or not frappe.has_permission(doc.doctype, "read", doc=doc, user=actor):
 		return
 	candidates = []
+	routed = []
 	for row in rows:
 		if frappe.db.get_value("Prozess Typ", row.parent, "is_active"):
 			args = [doc.doctype, doc.name, method, row.parent, row.name, rule_digest(row), actor]
+			if row.event_source_key:
+				routed.append((row, args))
+				continue
 			if row.event_cause_key:
 				candidates.append((row, args))
 				continue
@@ -130,6 +136,9 @@ def capture(doc, method):
 			# Internal record in the source transaction, without emitting further document events.
 			entry.db_insert()
 			frappe.db.after_commit.add(partial(_enqueue, entry.name))
+	if routed:
+		for receipt in routing.capture(doc, method, routed):
+			frappe.db.after_commit.add(partial(_enqueue, receipt))
 	if candidates:
 		_reserve(doc, method, candidates)
 
@@ -216,7 +225,7 @@ def _eligible_payload(row, source):
 
 
 def _dispatch(event_args):
-	from . import automatic, deadlines, ensure_process_runtimes_registered
+	from . import deadlines, ensure_process_runtimes_registered
 
 	doctype, name, method, typ, trigger_name, digest, actor, *binding = event_args
 	worker = frappe.session.user
@@ -235,6 +244,8 @@ def _dispatch(event_args):
 		if rule_digest(row) != digest or not _unique(row):
 			return
 		validate_trigger(row)
+		if row.event_source_key:
+			return routing.dispatch(source, row, binding)
 		payload = _eligible_payload(row, source)
 		if payload is None:
 			return
@@ -261,14 +272,22 @@ def _dispatch(event_args):
 				if not previous:
 					return
 				frappe.get_doc(INSTANCE, previous).check_permission("read")
-		if _one({"event_identity": identity}):
-			return
-		doc = frappe.get_doc({
-			"doctype": INSTANCE, **link, "prozess_typ": typ, "orchestrator_backend": "local",
-			"event_identity": identity, "previous_instance": previous, "payload_json": frappe.as_json(payload),
-		})
-		doc.flags.event_insert = _INSERT
-		doc.insert()
-		return automatic.start(doc.name).name
+		return _start(link, typ, identity, previous, payload)
 	finally:
 		frappe.set_user(worker)
+
+
+def _start(link, typ, identity, previous, payload, version=None):
+	from . import automatic
+
+	if _one({"event_identity": identity}):
+		return
+	doc = frappe.get_doc({
+		"doctype": INSTANCE, **link, "prozess_typ": typ, "orchestrator_backend": "local",
+		"event_identity": identity, "previous_instance": previous, "payload_json": frappe.as_json(payload),
+	})
+	if version:
+		doc.prozess_version = version
+	doc.flags.event_insert = _INSERT
+	doc.insert()
+	return automatic.start(doc.name).name
