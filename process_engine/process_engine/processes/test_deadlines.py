@@ -799,3 +799,47 @@ class TestDeadlines(TestCase):
 			self.worker(doc.aufgaben[0]).result(timeout=20)
 		lock.assert_called_once()
 		self.assertEqual(effects, ["caller"])
+
+	def test_embedded_transaction_lost(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		effects = []
+		todo = doc.aufgaben[0].todo
+		frappe.db.set_value("ToDo", todo, "description", "caller")
+		frappe.db.after_commit.add(lambda: effects.append("commit"))
+		frappe.db.after_rollback.add(lambda: effects.append("rollback"))
+		error = frappe.db.OperationalError(1213, "deadlock")
+
+		def victim(*args):
+			# Destroy the transaction and savepoint without Frappe's callback cleanup.
+			frappe.db.sql("ROLLBACK")
+			raise frappe.QueryDeadlockError(error) from error
+
+		with patch.object(deadlines, "_verify_completion", side_effect=victim) as verify, \
+			self.assertRaises(frappe.QueryDeadlockError) as caught:
+			deadlines.execute(*self.job(doc.aufgaben[0]))
+		verify.assert_called_once()
+		self.assertIs(caught.exception.__cause__, error)
+		self.assertEqual(frappe.db.transaction_writes, 0)
+		frappe.db.commit()
+		self.assertEqual(effects, ["rollback"])
+		self.assertNotEqual(frappe.db.get_value("ToDo", todo, "description"), "caller")
+
+	def test_embedded_realtime_messages(self):
+		doc = self.fixture()
+		frappe.db.commit()
+
+		def fail(*args):
+			frappe.publish_realtime("discard", after_commit=True)
+			raise frappe.ValidationError
+
+		for pending in (False, True):
+			with self.subTest(pending=pending), patch("frappe.realtime.emit_via_redis") as emit:
+				if pending:
+					frappe.publish_realtime("before", after_commit=True)
+				with patch.object(deadlines, "_verify_completion", fail), self.assertRaises(frappe.ValidationError):
+					deadlines.execute(*self.job(doc.aufgaben[0]))
+				frappe.publish_realtime("after", after_commit=True)
+				frappe.db.commit()
+				self.assertEqual([call.args[0] for call in emit.call_args_list],
+					["before", "after"] if pending else ["after"])

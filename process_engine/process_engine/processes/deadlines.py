@@ -3,6 +3,7 @@
 import json
 import time
 from contextvars import ContextVar
+from copy import copy
 from datetime import date, timedelta
 from functools import partial
 from random import uniform
@@ -506,12 +507,9 @@ def _conflict(error):
 	)
 
 
-def _callbacks():
+def _transaction_callbacks():
 	db = frappe.db
-	yield from (db.before_commit, db.after_commit, db.before_rollback, db.after_rollback)
-	job = getattr(frappe.local, "job", None)
-	if job:
-		yield job.after_job
+	return db.before_commit, db.after_commit, db.before_rollback, db.after_rollback
 
 
 def _queue_entry(name, row_name, generation):
@@ -532,7 +530,8 @@ def _clean_transaction():
 	return (
 		not frappe.db._disable_transaction_control
 		and not frappe.db.transaction_writes
-		and not any(manager._functions for manager in _callbacks())
+		and not any(manager._functions for manager in _transaction_callbacks())
+		and not frappe.local.job.after_job._functions
 	)
 
 
@@ -540,24 +539,39 @@ def _embedded(name, row_name, generation):
 	"""A savepoint alone does not undo callback registrations in Frappe."""
 	db = frappe.db
 	point = "deadline_" + uuid4().hex
-	callbacks = [(manager, manager._functions.copy()) for manager in _callbacks()]
+	callbacks = [(manager, manager._functions.copy()) for manager in _transaction_callbacks()]
+	job = getattr(frappe.local, "job", None)
+	if job:
+		pending_jobs = job.after_job._functions.copy()
+	realtime = copy(getattr(frappe.local, "_realtime_log", None))
 	writes = db.transaction_writes
 	db.savepoint(point)
 	try:
 		result = _attempt(name, row_name, generation)
 	except Exception as error:
-		for manager, pending in callbacks:
-			manager._functions = pending
+		# Job callbacks are independent of transaction rollback.
+		if job:
+			job.after_job._functions = pending_jobs
 		try:
 			db.rollback(save_point=point)
-			db.release_savepoint(point)
 		except Exception as cleanup:
-			# Preserve the original DB cause if the server destroyed the savepoint.
-			if hasattr(error, "add_note"):
+			# InnoDB may already have rolled back the entire transaction.
+			# Never roll back a still-active caller transaction on cleanup errors.
+			if db.db_type == "mariadb" and not db.sql("SELECT @@in_transaction")[0][0]:
+				db.rollback()
+			elif hasattr(error, "add_note"):
 				error.add_note(f"Deadline savepoint cleanup failed: {type(cleanup).__name__}")
-		finally:
-			# Frappe also resets this counter on ROLLBACK TO SAVEPOINT.
+		else:
+			# ROLLBACK TO resets the write counter but leaves pending messages.
 			db.transaction_writes = writes
+			for manager, pending in callbacks:
+				manager._functions = pending
+			if realtime is None:
+				if hasattr(frappe.local, "_realtime_log"):
+					del frappe.local._realtime_log
+			else:
+				frappe.local._realtime_log = realtime
+			db.release_savepoint(point)
 		raise
 	db.release_savepoint(point)
 	return result
