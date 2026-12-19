@@ -58,7 +58,7 @@ class TestEvents(TestCase):
 		self.created.append((doc.doctype, doc.name))
 		return doc
 
-	def fixture(self, survey=False):
+	def fixture(self, survey=False, reopen=False):
 		rows = [
 			{"key": self.key, "source_event": "after_insert", "event_action": "start"},
 			{"key": self.key + "_desk"},
@@ -79,7 +79,7 @@ class TestEvents(TestCase):
 		steps = [{"step_key": "inspect", "titel": "Inspection", "task_type": "manual_check", "pflicht": 0}]
 		if survey:
 			steps = [
-				{"step_key": "reply", "titel": "Reply", "task_type": "wait_until", "pflicht": 1,
+				{"step_key": "reply", "reopen_on_false": int(reopen), "titel": "Reply", "task_type": "wait_until", "pflicht": 1,
 					"wait_when": '{"all":[{"field":"payload.received","op":"==","value":1}]}'},
 				{"step_key": "audit", "titel": "Audit", "task_type": "wait_until", "pflicht": 1,
 					"wait_when": '{"all":[{"field":"payload.received","op":"==","value":1}]}'},
@@ -145,6 +145,42 @@ class TestEvents(TestCase):
 		frappe.db.commit()
 		self.assertIsNone(events.execute(self.update))
 		self.assertEqual(frappe.db.count(automatic.INSTANCE, {"prozess_typ": self.key}), 2)
+
+	def test_shipping_confirmation_requires_bound_delivery(self):
+		from . import ProcessPluginRegistry, recheck_wait
+
+		self.fixture(survey=True, reopen=True)
+		name = events.execute(self.start)
+		frappe.db.commit()
+		received = 1
+		with patch.dict(ProcessPluginRegistry._wait_checkers):
+			ProcessPluginRegistry.register_wait_checker(self.key, "reply", lambda doc: {"received": received})
+			self.assertIsNone(events.execute(self.update))
+			for _ in range(2):
+				doc = automatic._locked(name)
+				task = next(r for r in doc.aufgaben if r.step_key == "reply")
+				self.assertFalse(task.erfuellt)
+				received = 1
+				self.assertEqual(deadlines.wake(name, "reply", {"received": 1},
+					expected_generation=task.wait_generation), name)
+				received = 0
+				doc = automatic._locked(name)
+				self.assertTrue(recheck_wait(doc))
+				doc.save()
+			received = 1
+			self.assertIsNone(events.execute(self.capture("on_update")))
+			doc = automatic._locked(name)
+			task = next(r for r in doc.aufgaben if r.step_key == "reply")
+			self.assertEqual(task.wait_state, "waiting")
+			self.assertEqual(deadlines.wake(name, "reply", {"received": 1},
+				expected_generation=task.wait_generation), name)
+			deadlines.wake(name, "audit", {"received": 1})
+			doc = automatic._locked(name)
+			doc.status = "Abgeschlossen"
+			doc.save()
+			received = 0
+			self.assertFalse(recheck_wait(doc))
+			self.assertTrue(all(r.erfuellt for r in automatic._locked(name).aufgaben))
 
 	def test_survey_reply_targets_only_one_wait(self):
 		self.fixture(survey=True)

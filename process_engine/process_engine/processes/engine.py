@@ -184,6 +184,13 @@ class ProcessPluginRegistry:
 	def register_validator(cls, key: str, fn: Callable[[Document], None]) -> None:
 		cls._validators[key] = fn
 
+	_wait_checkers: dict[tuple[str, str], Callable[[Document], dict | None]] = {}
+
+	@classmethod
+	def register_wait_checker(cls, process_type: str, step_key: str, checker: Callable) -> None:
+		"""Bind a terminal wait to a trusted current-state reader for this process type."""
+		cls._wait_checkers[process_type, step_key.strip()] = checker
+
 	@classmethod
 	def register_update_hook(cls, key: str, fn: Callable[[Document], None]) -> None:
 		cls._update_hooks[key] = fn
@@ -472,6 +479,7 @@ class ProcessEngine:
 
 	@events.process_work
 	def on_update(self, doc: Document) -> None:
+		deadlines.verify_reopen(self, doc)
 		self._ensure_todos_if_started(doc)
 		automatic.enqueue_ready(self, doc)
 		deadlines.enqueue_ready(doc)

@@ -6,14 +6,14 @@ from functools import partial
 
 import frappe
 from frappe import _
-from frappe.utils import getdate
+from frappe.utils import getdate, now_datetime
 
 from . import automatic, conditions, events
 from .task_registry import step_handler_key
 
 WAIT = "wait_until"
 _INTERNAL = object()
-PROTECTED = ("deadline_anchor", "wait_generation", "wait_override", "wait_pending", "wait_state", "wait_inputs")
+PROTECTED = ("deadline_anchor", "wait_generation", "wait_override", "wait_pending", "wait_state", "wait_inputs", "wait_audit")
 OPEN = ("waiting", "review")
 
 
@@ -38,6 +38,19 @@ def _predecessor(version, step):
 
 def validate_definition(version):
 	specs = {f.fieldname: f.fieldtype for f in version.payload_field_specs or []}
+	reopen = [s for s in version.schritte or [] if s.reopen_on_false]
+	if reopen:
+		step = reopen[0]
+		key = (step.step_key or "").strip()
+		if len(reopen) != 1 or step.task_type != WAIT or not step.wait_when:
+			frappe.throw(_("Nur eine bedingte Wiedervorlage kann erneut geöffnet werden."))
+		if (
+			any((s.parent_step_key or "").strip() == key for s in version.schritte)
+			or any((e.depends_on_step_key or "").strip() == key for e in version.schritt_kanten or [])
+			or any(((p.kind or "").strip() == "step_input" and (p.target or "").strip() == key)
+				or ((p.kind or "").strip() == "payload_output" and (p.step_key or "").strip() == key) for p in version.schritt_io or [])
+		):
+			frappe.throw(_("Wiederholbare Wiedervorlagen erlauben keine Folgeschritte oder Ausgaben."))
 	for step in version.schritte or []:
 		if not (step.deadline_source or step.deadline_reference or step.wait_when or step.task_type == WAIT):
 			continue
@@ -111,6 +124,11 @@ def _date(value):
 
 def _due_date(engine, doc, step, row, payload):
 	if not step.deadline_source:
+		if step.reopen_on_false:
+			# Keep the original creation-relative date even across overrides.
+			if not row.deadline_anchor and not row.wait_override:
+				row.deadline_anchor = row.faellig_am
+			return row.wait_override or row.deadline_anchor
 		return getdate(row.wait_override or row.faellig_am) if row.wait_override or row.faellig_am else None
 	if step.deadline_source == "payload":
 		raw = payload.get(step.deadline_reference)
@@ -151,6 +169,101 @@ def _other_open_wait(doc, row):
 	)
 
 
+def _facts(doc, step):
+	from .engine import ProcessPluginRegistry
+
+	checker = ProcessPluginRegistry._wait_checkers.get((doc.prozess_typ, step.step_key.strip()))
+	if not checker:
+		frappe.throw(_("Keine passende Prüfung für die Wiedervorlage registriert."))
+	values = checker(doc)
+	if values is None:
+		return None
+	_group, rules = conditions.parse(step.wait_when)
+	keys = {rule["field"][8:] for rule in rules}
+	if not isinstance(values, dict) or not keys.issubset(values):
+		frappe.throw(_("Unvollständige Prüfung der Wiedervorlage."))
+	version = frappe.get_cached_doc("Prozess Version", doc.prozess_version)
+	specs = {f.fieldname: f.fieldtype for f in version.payload_field_specs if f.fieldname in keys}
+	facts = {key: values[key] for key in keys}
+	automatic._check_types(facts, {
+		key: kind if kind in automatic.TYPES else "Data" for key, kind in specs.items()
+	})
+	return facts
+
+
+def recheck_wait(doc, *, expected_generation=None):
+	"""Stage a server-side check for the caller's next save. Lock source records first."""
+	from .engine import ProcessEngine
+
+	if doc.doctype != automatic.INSTANCE or not automatic._active(doc):
+		return False
+	locked = automatic._locked(doc.name)
+	if not automatic._active(locked) or locked.prozess_version != doc.prozess_version:
+		return False
+	engine = ProcessEngine.for_instance(locked)
+	for row in locked.aufgaben:
+		step = engine.step_definition(locked, row)
+		if not step.reopen_on_false or row.wait_state != "done":
+			continue
+		automatic._authorize(locked, frappe.session.user)
+		locked.check_permission("read")
+		current = next((r for r in doc.aufgaben if r.name == row.name), None)
+		if not current or current.wait_generation != row.wait_generation:
+			return False
+		if expected_generation is not None and (
+			type(expected_generation) is not int or expected_generation != row.wait_generation
+		):
+			return False
+		doc.flags.wait_recheck = (_INTERNAL, row.name, row.wait_generation, frappe.session.user)
+		return True
+	return False
+
+
+def _reopen(doc, row, step):
+	request = doc.flags.wait_recheck
+	if not step.reopen_on_false or request != (_INTERNAL, row.name, row.wait_generation, frappe.session.user):
+		return False
+	doc.flags.wait_recheck = None
+	if not automatic._active(doc):
+		frappe.throw(_("Nur laufende Prozesse können eine Wiedervorlage erneut öffnen."))
+	values = _facts(doc, step)
+	if values is None or conditions.matches(conditions.parse(step.wait_when), {}, values):
+		return False
+	row.wait_inputs = _inputs(step, values)
+	row.wait_override = row.faellig_am = None
+	row.erfuellt, row.erfuellt_am, row.erfuellt_von = 0, None, None
+	row.status, row.wait_state, row.wait_pending = "Offen", "blocked", 0
+	row.wait_generation += 1
+	history = json.loads(row.wait_audit or "[]")
+	history.append({"event": "reopen_on_false", "generation": row.wait_generation,
+		"user": frappe.session.user, "at": str(now_datetime())})
+	row.wait_audit = json.dumps(history)
+	doc.flags.verify_reopen = (_INTERNAL, row.name, row.wait_generation, row.wait_inputs)
+	return True
+
+
+def verify_reopen(engine, doc):
+	"""Check the persisted transition before scheduling any work from this save."""
+	request = doc.flags.verify_reopen
+	if not request or request[0] is not _INTERNAL:
+		return
+	doc.flags.verify_reopen = None
+	_marker, name, generation, inputs = request
+	current = automatic._locked(doc.name)
+	row = next((r for r in current.aufgaben if r.name == name), None)
+	if not row or not automatic._active(current) or current.prozess_version != doc.prozess_version:
+		raise frappe.ValidationError
+	step = engine.step_definition(current, row)
+	expected = "waiting" if engine._is_task_unlocked(current, row) else "blocked"
+	values = _facts(current, step)
+	if (
+		row.wait_state != expected or row.status != "Offen" or row.erfuellt
+		or row.wait_generation != generation or row.wait_inputs != inputs
+		or values is None or _inputs(step, values) != inputs
+	):
+		frappe.throw(_("Prüfergebnis oder Freigabe hat sich beim Speichern geändert."))
+
+
 def sync(engine, doc):
 	if doc.doctype != automatic.INSTANCE or not doc.prozess_version:
 		return
@@ -159,6 +272,7 @@ def sync(engine, doc):
 		step = engine.step_definition(doc, row)
 		if not step.deadline_source and row.task_type != WAIT:
 			continue
+		reopened = row.wait_state == "done" and _reopen(doc, row, step)
 		if row.wait_state in ("done", "cancelled"):
 			continue
 		payload = automatic._payload(doc)
@@ -172,6 +286,13 @@ def sync(engine, doc):
 			if row.wait_state in OPEN:
 				row.wait_generation += 1
 			row.wait_state, row.wait_pending = "blocked", 0
+			continue
+		if step.reopen_on_false:
+			# Shared payload edits never signal a checked wait, even after re-release.
+			if changed or row.wait_state not in OPEN:
+				if not reopened:
+					row.wait_generation = (row.wait_generation or 0) + 1
+				row.wait_state, row.status, row.wait_pending = "waiting", "Offen", 0
 			continue
 		previous = _inputs(step, automatic._payload(old))
 		input_changed = step.wait_when and _inputs(step, payload) != previous
@@ -246,6 +367,10 @@ def change(name, row_name, action, values):
 		frappe.throw(_("Wiedervorlage ist nicht offen."))
 	doc, row, step = locked
 	automatic._authorize(doc, frappe.session.user)
+	if step.reopen_on_false:
+		generation = values.get("wait_generation")
+		if type(generation) is not int or generation != row.wait_generation:
+			frappe.throw(_("Wiedervorlage wurde geändert. Bitte neu laden."))
 	if action == "cancel_wait" and values.get("confirm"):
 		row.wait_state = "cancelled"
 		row.faellig_am = row.wait_override = None
@@ -256,12 +381,12 @@ def change(name, row_name, action, values):
 	else:
 		frappe.throw(_("Ungültige Aktion."))
 	row.wait_generation += 1
-	row.wait_pending = int(bool(step.wait_when) and action == "reschedule")
+	row.wait_pending = int(bool(step.wait_when) and not step.reopen_on_false and action == "reschedule")
 	_save(doc, row)
 	return {"ok": True, "status": doc.status}
 
 
-def wake(name, step_key, values):
+def wake(name, step_key, values, *, expected_generation=None):
 	"""An event can replace a timer, but cannot override a wait condition or a cancellation."""
 	doc = automatic._locked(name)
 	automatic._authorize(doc, frappe.session.user)
@@ -272,12 +397,21 @@ def wake(name, step_key, values):
 	if not locked:
 		return
 	doc, row, step = locked
+	if step.reopen_on_false:
+		if expected_generation is None:
+			if not events.bound_delivery(doc.prozess_typ, step_key):
+				return
+		elif type(expected_generation) is not int or row.wait_generation != expected_generation:
+			return
+		facts = _facts(doc, step)
+		if facts is None or _inputs(step, facts) != _inputs(step, values):
+			return
 	payload = automatic._payload(doc)
 	payload.update(values)
 	if step.wait_when and not conditions.matches(conditions.parse(step.wait_when), {}, payload):
 		return
 	doc.payload_json = frappe.as_json(payload)
-	row.wait_inputs = None
+	row.wait_inputs = _inputs(step, values) if step.reopen_on_false else None
 	row.wait_pending = 0
 	row.wait_generation += 1
 	row.wait_state = "done"
@@ -309,6 +443,10 @@ def _verify_completion(name, row_name, version, generation, *, event=False):
 	step = engine.step_definition(doc, row)
 	payload = automatic._payload(doc)
 	due = _due_date(engine, doc, step, row, payload)
+	if step.reopen_on_false:
+		facts = _facts(doc, step)
+		if facts is None or _inputs(step, facts) != row.wait_inputs:
+			raise frappe.ValidationError
 	if not engine._is_task_unlocked(doc, row) or not (
 		conditions.matches(conditions.parse(step.wait_when), {}, _condition_inputs(doc, row))
 		if step.wait_when else event or (due and due <= getdate())
@@ -330,7 +468,9 @@ def execute(name, row_name, generation):
 		frappe.set_user(doc.started_by)
 		automatic._authorize(doc, doc.started_by)
 		row.wait_pending = 0
-		if not step.wait_when or conditions.matches(conditions.parse(step.wait_when), {}, _condition_inputs(doc, row)):
+		if not step.reopen_on_false and (
+			not step.wait_when or conditions.matches(conditions.parse(step.wait_when), {}, _condition_inputs(doc, row))
+		):
 			row.wait_state = "done"
 			row.status = "Erledigt"
 		elif _due(row):

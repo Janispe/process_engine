@@ -47,7 +47,11 @@ def ensure_process_runtimes_registered() -> bool:
 	return loaded
 
 
+from .deadlines import recheck_wait
+
+
 __all__ = [
+	"recheck_wait",
 	"BACKEND_LOCAL",
 	"BACKEND_TEMPORAL",
 	"STATUS_ABGESCHLOSSEN",

@@ -114,6 +114,7 @@ async function _pe_set_active_version(frm) {
 
 async function _pe_wait_dialog(frm, row, action) {
 	if (frm.is_dirty()) return frappe.msgprint(__("Bitte zuerst speichern."));
+	const wait_generation = row.wait_generation;
 	const args = { docname: frm.doc.name, row_name: row.name, action_key: action.key };
 	const { message } = await frappe.call({
 		method: "process_engine.process_engine.doctype.prozess_instanz.prozess_instanz.get_task_action_dialog",
@@ -123,7 +124,7 @@ async function _pe_wait_dialog(frm, row, action) {
 		if (frm.is_dirty()) return frappe.msgprint(__("Bitte zuerst speichern."));
 		await frappe.call({
 			method: PE_RUN_ACTION,
-			args: { ...args, payload_json: JSON.stringify({ user_values: values }) },
+			args: { ...args, payload_json: JSON.stringify({ user_values: { ...values, wait_generation } }) },
 			freeze: true,
 		});
 		if (!frm.is_dirty()) await frm.reload_doc();
