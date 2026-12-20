@@ -26,6 +26,7 @@ ROW_IDENTITY = (
 	"name", "step_key", "task_type", "handler_key", "depends_on_json", "parent_step_key", "pflicht", "todo",
 )
 ROW_RESULT = ("status", "erfuellt", "erfuellt_von", "erfuellt_am", "result_json")
+_transaction_guard = ContextVar("linked_create_guard", default=None)
 _executing = ContextVar("linked_create_executing", default=frozenset())
 _active_result = ContextVar("linked_create_result", default=None)
 
@@ -240,6 +241,29 @@ def execution(instance, row):
 		_executing.reset(token)
 
 
+def _abort_transaction(db, rollback, error):
+	"""A missing savepoint is not proof that the server discarded the writes."""
+	try:
+		if db.db_type == "mariadb" and not db.sql("SELECT @@in_transaction")[0][0]:
+			# InnoDB already aborted a victim. Still drain Frappe's rollback
+			# callbacks and clear commit callbacks for the lost transaction.
+			error.add_note("Database transaction already rolled back by the server.")
+		else:
+			error.add_note("Savepoint recovery failed; aborting the entire transaction.")
+		if db._disable_transaction_control:
+			# Frappe silently ignores a full rollback during some hooks.
+			raise RuntimeError("Transaction control disabled")
+		rollback()
+	except BaseException as failure:
+		# Even a failing rollback hook must not leave a committable connection.
+		error.add_note(f"Transaction cleanup failed: {type(failure).__name__}. Closing connection.")
+		db.close()
+		db.value_cache.clear()
+		db.transaction_writes = 0
+		for queue in (db.before_commit, db.after_commit, db.before_rollback, db.after_rollback):
+			queue.reset()
+
+
 @contextmanager
 def request_transaction():
 	"""Keep the caller's transaction and pending callbacks intact on failure."""
@@ -257,9 +281,12 @@ def request_transaction():
 	commit, rollback = db.commit, db.rollback
 	interrupted = False
 
-	def reject(*args, **kwargs):
+	def interrupt():
 		nonlocal interrupted
 		interrupted = True
+
+	def reject(*args, **kwargs):
+		interrupt()
 		frappe.throw(_("Ein Dokument-Hook wollte die Erstelltransaktion vorzeitig beenden."))
 
 	def rollback_to_point(*, save_point=None, **kwargs):
@@ -267,7 +294,9 @@ def request_transaction():
 			reject()
 		return rollback(save_point=save_point, **kwargs)
 
+	parent = _transaction_guard.get()
 	db.savepoint(point)
+	token = _transaction_guard.set((db, interrupt))
 	try:
 		# before_commit is too late: Frappe already cleared rollback callbacks.
 		db.commit, db.rollback = reject, rollback_to_point
@@ -282,19 +311,26 @@ def request_transaction():
 			frappe.local._realtime_log = realtime
 		elif hasattr(frappe.local, "_realtime_log"):
 			del frappe.local._realtime_log
-		# A snapshot conflict and a deadlock share the same Frappe exception.
-		# Only the latter may have already invalidated the savepoint.
 		try:
 			rollback(save_point=point)
-			db.transaction_writes = writes
-			db.release_savepoint(point)
-		except Exception as cleanup:
-			if db.db_type == "mariadb" and not db.sql("SELECT @@in_transaction")[0][0]:
-				rollback()
+		except BaseException as cleanup:
+			exc.add_note(f"Savepoint rollback failed: {type(cleanup).__name__}")
+			if parent and parent[0] is db:
+				# The enclosing guard still prevents commits. Make it roll back
+				# even if the caller catches this exception inside that guard.
+				parent[1]()
 			else:
-				exc.add_note(f"Linked creation cleanup failed: {type(cleanup).__name__}")
+				_abort_transaction(db, rollback, exc)
+		else:
+			db.transaction_writes = writes
+			try:
+				db.release_savepoint(point)
+			except Exception as cleanup:
+				# The writes are already undone. Keep earlier caller work.
+				exc.add_note(f"Savepoint release failed: {type(cleanup).__name__}")
 		raise
 	finally:
+		_transaction_guard.reset(token)
 		db.commit, db.rollback = commit, rollback
 
 

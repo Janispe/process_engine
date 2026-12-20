@@ -340,3 +340,96 @@ class TestLinkedExecution(TestCase):
 		self.assertEqual(frappe.db.count("ToDo", {"description": "Prior " + self.key}), 2)
 		self.assertEqual(frappe.get_all("ToDo", filters=self.values, pluck="name"), created)
 		self.assertEqual(frappe.get_doc(linked_create.INSTANCE, self.instance).payload("created_record"), created[0])
+
+	def test_missing_savepoint_cannot_commit_partial_creation(self):
+		doc = self.fixture()
+		frappe.db.commit()
+		db = frappe.local.db
+		task = self.resolve()
+		effects = []
+		db.after_commit.add(lambda: effects.append("commit"))
+		db.after_rollback.add(lambda: effects.append("rollback"))
+		with patch.object(db, "savepoint", wraps=db.savepoint) as points:
+			def lose_point(*args, **kwargs):
+				self.assertTrue(db.exists("ToDo", self.values))
+				db.release_savepoint(points.call_args_list[0].args[0])
+				raise RuntimeError("after insert")
+
+			with patch.object(type(doc), "save", lose_point), self.assertRaisesRegex(RuntimeError, "after insert"):
+				self.engine.execute_linked_create(task, self.values)
+		db.commit()
+		self.assertEqual(effects, ["rollback"])
+		self.assertFalse(db.exists("ToDo", self.values))
+		self.assertFalse(self.resolve().row.erfuellt)
+
+	def test_failed_full_rollback_disconnects_before_caller_commit(self):
+		db = frappe.local.db
+		original = db.sql("select connection_id()")[0][0]
+		db.before_rollback.add(lambda: self.fail("rollback hook failure"))
+		with patch.object(db, "savepoint", wraps=db.savepoint) as points, self.assertRaisesRegex(RuntimeError, "partial"):
+			with linked_create.request_transaction():
+				frappe.get_doc({"doctype": "ToDo", "description": self.key}).insert()
+				db.release_savepoint(points.call_args_list[0].args[0])
+				raise RuntimeError("partial")
+		db.commit()
+		self.assertNotEqual(db.sql("select connection_id()")[0][0], original)
+		self.assertFalse(db.exists("ToDo", {"description": self.key}))
+
+	def test_missing_inner_savepoint_uses_outer_boundary(self):
+		db = frappe.local.db
+		previous = frappe.get_doc({"doctype": "ToDo", "description": "Prior " + self.key}).insert()
+		with self.assertRaises(frappe.ValidationError):
+			with linked_create.request_transaction():
+				with patch.object(db, "savepoint", wraps=db.savepoint) as points, self.assertRaises(RuntimeError):
+					with linked_create.request_transaction():
+						frappe.get_doc({"doctype": "ToDo", "description": self.key}).insert()
+						db.release_savepoint(points.call_args_list[0].args[0])
+						raise RuntimeError("partial")
+		db.commit()
+		self.assertTrue(db.exists("ToDo", previous.name))
+		self.assertFalse(db.exists("ToDo", {"description": self.key}))
+
+	def test_release_error_after_recovery_preserves_earlier_writes(self):
+		db = frappe.local.db
+		previous = frappe.get_doc({"doctype": "ToDo", "description": "Prior " + self.key}).insert()
+		with patch.object(db, "release_savepoint", side_effect=RuntimeError("release")), self.assertRaisesRegex(RuntimeError, "partial"):
+			with linked_create.request_transaction():
+				frappe.get_doc({"doctype": "ToDo", "description": self.key}).insert()
+				raise RuntimeError("partial")
+		db.commit()
+		self.assertTrue(db.exists("ToDo", previous.name))
+		self.assertFalse(db.exists("ToDo", {"description": self.key}))
+
+	def test_deadlock_victim_cannot_run_commit_callbacks(self):
+		names = [frappe.get_doc({"doctype": "ToDo", "description": self.key}).insert().name for _ in range(2)]
+		frappe.db.commit()
+		site, path = frappe.local.site, frappe.local.sites_path
+		locked = Barrier(2, timeout=30)
+
+		def compete(index):
+			frappe.init(site=site, sites_path=path)
+			try:
+				frappe.connect()
+				frappe.set_user("Administrator")
+				db = frappe.local.db
+				effects = []
+				db.after_commit.add(lambda: effects.append("commit"))
+				db.after_rollback.add(lambda: effects.append("rollback"))
+				try:
+					with linked_create.request_transaction():
+						db.set_value("ToDo", names[index], "priority", "High")
+						locked.wait()
+						db.set_value("ToDo", names[1 - index], "priority", "High")
+				except frappe.QueryDeadlockError as exc:
+					self.assertEqual(exc.__cause__.args[0], 1213)
+					self.assertIn("Database transaction already rolled back by the server.", exc.__notes__)
+					db.commit()
+					return ("victim", effects)
+				db.commit()
+				return ("winner", effects)
+			finally:
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			results = list(pool.map(compete, range(2)))
+		self.assertCountEqual(results, [("victim", ["rollback"]), ("winner", ["commit"])])
