@@ -176,6 +176,22 @@ class TestLinkedExecution(TestCase):
 		self.assertTrue(doc.aufgaben[0].erfuellt)
 		self.assertFalse(self.engine._conditions_allow(doc, doc.aufgaben[0]))
 
+	def test_assignment_stays_closed_after_output_changes_start_condition(self):
+		doc = self.fixture(guard_output=True)
+		doc.aufgaben[0].verantwortlich = "Administrator"
+		doc.save()
+		todo = doc.aufgaben[0].todo
+		self.assertTrue(todo)
+		self.engine.execute_linked_create(self.resolve(), self.values)
+		for save_again in (False, True):
+			doc.reload()
+			if save_again:
+				doc.save()
+				doc.reload()
+			self.assertTrue(doc.aufgaben[0].erfuellt)
+			self.assertEqual(doc.aufgaben[0].todo, todo)
+			self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Closed")
+
 	def test_reopened_predecessor_during_save(self):
 		doc = self.fixture(predecessor=True)
 		first, last = doc.aufgaben

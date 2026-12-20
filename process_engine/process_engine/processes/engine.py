@@ -1033,7 +1033,10 @@ class ProcessEngine:
 					todo_doc.save(ignore_permissions=True)
 			return
 		manual = row.task_type == TASK_TYPE_MANUAL_CHECK
-		if ((managed or manual) and not row.verantwortlich) or not self._is_task_unlocked(doc, row):
+		# A completed creation may no longer meet its own start condition.
+		completed = checked_create and row.erfuellt and row.status == TODO_STATUS_ERLEDIGT
+		gate = self._predecessors_allow if completed else self._is_task_unlocked
+		if ((managed or manual) and not row.verantwortlich) or not gate(doc, row):
 			# A blocked successor may still be reopened, but must not be assigned yet.
 			detach = managed or (manual and (not row.verantwortlich or row is _manual_action_row.get()))
 			if todo_doc and (todo_doc.status == "Open" or detach):
