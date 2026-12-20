@@ -6,7 +6,7 @@ import { chromium } from "playwright";
 
 const rpc = "process_engine.process_engine.doctype.prozess_instanz.prozess_instanz.";
 
-async function render(t, { unlocked, withInput = false, extensionResponse = { message: [] } }) {
+async function render(t, { unlocked, withInput = false, linked = false, extensionResponse = { message: [] } }) {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
@@ -15,7 +15,9 @@ async function render(t, { unlocked, withInput = false, extensionResponse = { me
   });
   page.setDefaultTimeout(5000);
   page.on("pageerror", (error) => assert.fail(error.message));
-  await page.evaluate(({ unlocked, withInput, rpc, extensionResponse }) => {
+  await page.evaluate(({ unlocked, withInput, rpc, extensionResponse, linked }) => {
+    window.task = linked ? { task_type: "create_linked_doc", konfig_json: '{"allow_ai_proposals":1}' }
+      : { task_type: "manual_check" };
     window.calls = [];
     window.dispatches = 0;
     window.alerts = [];
@@ -24,7 +26,7 @@ async function render(t, { unlocked, withInput = false, extensionResponse = { me
       ui: { form: { on() {} } },
       require: (_, ready) => ready?.(),
       db: { get_doc: async () => ({
-        schritte: [{ step_key: "check", titel: "Review", task_type: "manual_check" }],
+        schritte: [{ step_key: "check", titel: "Review", ...window.task }],
         schritt_io: withInput ? [{ step_key: "check", kind: "payload_input", target: "edition" }] : [],
         payload_field_specs: [{ fieldname: "edition", fieldtype: "Data" }],
       }) },
@@ -35,17 +37,23 @@ async function render(t, { unlocked, withInput = false, extensionResponse = { me
         if (method === rpc + "get_task_runtime_actions") {
           return { message: {
             unlocked: { row: unlocked },
-            actions: { row: [{ key: "confirm", has_action: true, disabled: !unlocked }] },
+            actions: { row: linked ? [
+              { key: "set_done", primary: true, has_action: true },
+              { key: "create_linked", primary: true, has_action: true },
+            ] : [{ key: "confirm", has_action: true, disabled: !unlocked }] },
           } };
         }
+        if (method === rpc + "get_task_action_dialog") return { message: {
+          dialog_revision: "revision", fields: [{ fieldname: "description", label: "Description", reqd: 1 }],
+        } };
         if (method !== rpc + "run_task_action") throw new Error(method);
         window.dispatches++;
-        if (window.dispatches === 1) {
+        if (!linked && window.dispatches === 1) {
           await new Promise((_, reject) => { window.failRequest = () => reject(new Error("retry")); });
         }
       },
     };
-  }, { unlocked, withInput, rpc, extensionResponse });
+  }, { unlocked, withInput, rpc, extensionResponse, linked });
   for (const file of [
     "public/js/process_instance_react.bundle.js",
     "process_engine/doctype/prozess_instanz/prozess_instanz.js",
@@ -62,7 +70,7 @@ async function render(t, { unlocked, withInput = false, extensionResponse = { me
       get_field: () => ({ $wrapper: { empty() {}, append: (el) => document.body.append(el) } }),
       doc: {
         name: "sample", prozess_version: "v1", payload_json: '{"edition":"print"}',
-        aufgaben: [{ name: "row", step_key: "check", task_type: "manual_check" }],
+        aufgaben: [{ name: "row", step_key: "check", ...window.task }],
       },
       reload_doc: async () => {},
     });
@@ -70,6 +78,7 @@ async function render(t, { unlocked, withInput = false, extensionResponse = { me
   await page.getByText("Alle Schritte", { exact: false }).first().click();
   await page.locator(".tp-step-row").click();
   await page.locator(".td-action").waitFor();
+  if (linked) return page;
   const reads = await page.evaluate(() => window.calls);
   assert.deepEqual(reads.sort((a, b) => a.method.localeCompare(b.method)), [
     { method: rpc + "get_task_detail_extensions", args: { docname: "sample" } },
@@ -113,4 +122,16 @@ test("local task detail extension receives the selected instance and row", async
     unlocked: true, extensionResponse: { message: [{ bundle: "/assets/example.js", component: "example" }] },
   });
   await page.getByText("sample/row", { exact: true }).waitFor();
+});
+
+test("linked dialog submits the selected creation action with its displayed revision", async (t) => {
+  const page = await render(t, { unlocked: true, linked: true });
+  await page.getByLabel("Description").fill("Review");
+  await page.getByRole("button", { name: "Anlegen" }).click();
+  await page.waitForFunction(() => window.dispatches === 1);
+  assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), {
+    method: rpc + "run_task_action",
+    args: { docname: "sample", row_name: "row", action_key: "create_linked",
+      payload_json: JSON.stringify({ user_values: { description: "Review" }, dialog_revision: "revision" }) },
+  });
 });

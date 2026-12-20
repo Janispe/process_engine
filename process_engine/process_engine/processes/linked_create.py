@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import re
 from uuid import uuid4
@@ -297,7 +298,7 @@ def request_transaction():
 		db.commit, db.rollback = commit, rollback
 
 
-def _dependencies(version, rows, step_key):
+def _dependencies(engine, doc, version, rows, step_key):
 	steps = {step.step_key: step for step in version.schritte}
 	producers = {}
 	deps = {key: set() for key in steps}
@@ -326,10 +327,15 @@ def _dependencies(version, rows, step_key):
 			continue
 		seen.add(key)
 		row = rows.get(key)
-		if not row or not row.erfuellt or row.status != "Erledigt":
+		if not row:
+			unavailable()
+		pending.extend(deps[key])
+		visible = engine._task_condition(doc, row, "sichtbar_wenn")
+		if visible is False:
+			continue
+		if visible is None or not row.erfuellt or row.status != "Erledigt":
 			unavailable()
 		context[key] = [row.name, row.status, row.erfuellt_von, str(row.erfuellt_am or "")]
-		pending.extend(deps[key])
 	return sorted(inputs[step_key]), context
 
 
@@ -383,10 +389,13 @@ class LinkedCreateTask:
 			if level and level not in meta.get_permlevel_access(permission, user=frappe.session.user):
 				frappe.throw(_("Kein Feldzugriff für die Erstellaufgabe."), frappe.PermissionError)
 
+	def dialog_revision(self):
+		return sha256(json.dumps(self.context, sort_keys=True).encode()).hexdigest()
+
 	def dialog(self):
 		self.check_fields("read")
 		self.check_fields("write")
-		return {"fields": [
+		return {"dialog_revision": self.dialog_revision(), "fields": [
 			{key: field[key] for key in ("fieldname", "label", "fieldtype", "options", "reqd", "length")}
 			| ({"default": self.fixed[name], "read_only": 1} if name in self.fixed else {})
 			for name, field in self.fields.items()
@@ -407,7 +416,8 @@ def resolve(doc, row):
 		or row.task_type != ACTION or (row.handler_key or ACTION) != ACTION
 		or type(ProcessEngine.for_instance(doc)._get_task_handler(row)) is not CreateLinkedDocTaskHandler):
 		unavailable()
-	ProcessEngine.for_instance(doc)._require_task_unlocked(doc, row, ACTION)
+	engine = ProcessEngine.for_instance(doc)
+	engine._require_task_unlocked(doc, row, ACTION)
 	fields = _field_contract(config)
 	payload = _payload(doc)
 	output = config["store_in_payload_field"]
@@ -416,7 +426,7 @@ def resolve(doc, row):
 	rows = {task.step_key: task for task in doc.aufgaben}
 	if len(rows) != len(doc.aufgaben):
 		unavailable()
-	input_keys, predecessors = _dependencies(version, rows, row.step_key)
+	input_keys, predecessors = _dependencies(engine, doc, version, rows, row.step_key)
 	specs = {spec.fieldname: spec for spec in version.payload_field_specs}
 	fixed = {}
 	for key, field in fields.items():

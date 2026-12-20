@@ -579,7 +579,14 @@ class CreateLinkedDocTaskHandler(BaseTaskHandler):
 		return [{"fieldname": field, "fieldtype": "Link" if target else "Data", "options": target}]
 
 	def runtime_actions(self, context: TaskHandlerContext, doc: Document, task_row) -> list[dict]:
-		actions = super().runtime_actions(context, doc, task_row)
+		from .linked_create import opted_config
+
+		if opted_config(doc, task_row):
+			if task_row.erfuellt or task_row.status not in {"Offen", "In Arbeit"}:
+				return []
+			actions = []
+		else:
+			actions = super().runtime_actions(context, doc, task_row)
 		actions.append({
 			"key": "create_linked", "label": _("Neu anlegen"), "primary": True,
 			"dialog": "create_linked",
@@ -712,6 +719,10 @@ class CreateLinkedDocTaskHandler(BaseTaskHandler):
 					or persisted_row.erfuellt_von != frappe.session.user or persisted.payload(output) != new_doc.name or json.loads(persisted_row.result_json or "{}") != {"created": new_doc.name}
 					or any(persisted.payload(key) != value for key, value in checked_task.context["inputs"].items())):
 					unavailable()
+				# Saving may import an externally reopened predecessor.
+				from .engine import ProcessEngine
+
+				ProcessEngine.for_instance(persisted)._require_task_unlocked(persisted, persisted_row, "create_linked_doc")
 				if bool(persisted_row.todo) != bool(persisted_row.verantwortlich):
 					unavailable()
 				if persisted_row.todo:

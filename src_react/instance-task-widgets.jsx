@@ -644,14 +644,15 @@ export function EmailDraftWidget({ step, version, payload, onComplete, helpers }
 // ============================================================================
 
 function CheckedCreateLinkedDoc({ statusRec, onComplete, helpers }) {
-  const [fields, setFields] = useState([]);
+  const [dialog, setDialog] = useState(null);
+  const fields = dialog?.fields || [];
   const [values, setValues] = useState({});
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   useEffect(() => {
     let active = true;
     helpers.getCreateDialog(statusRec.rowName).then((dialog) => {
-      if (active) setFields(dialog.fields);
+      if (active) setDialog(dialog);
     }).catch(() => {
       if (active) setError("Die Eingaben sind in diesem Prozessstand nicht verfügbar.");
     });
@@ -661,7 +662,7 @@ function CheckedCreateLinkedDoc({ statusRec, onComplete, helpers }) {
   const submit = async () => {
     setPending(true);
     try {
-      await onComplete({ created: values });
+      await onComplete({ created: values, dialog_revision: dialog.dialog_revision });
     } finally {
       setPending(false);
     }

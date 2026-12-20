@@ -249,8 +249,9 @@ async function _pe_render_instance_view(frm) {
 			}
 			const descriptors = actionsByRow[row.name] || [];
 			// Primaere, freigegebene, ausfuehrbare Aktion = die "Erledigen"-Aktion des Handlers.
-			const desc =
-				descriptors.find((d) => d.primary && !d.disabled && d.has_action) ||
+			const desc = row.task_type === "create_linked_doc"
+				? descriptors.find((d) => d.key === "create_linked" && !d.disabled && d.has_action)
+				: descriptors.find((d) => d.primary && !d.disabled && d.has_action) ||
 				descriptors.find((d) => !d.disabled && d.has_action);
 			if (!desc) {
 				const blocked = descriptors.find((d) => d.disabled && d.reason);
@@ -269,7 +270,10 @@ async function _pe_render_instance_view(frm) {
 				}
 
 				const userValues = _pe_user_values(row.task_type, data);
-				const payloadJson = userValues ? JSON.stringify({ user_values: userValues }) : null;
+				const payloadJson = userValues ? JSON.stringify({
+					user_values: userValues,
+					dialog_revision: data?.dialog_revision,
+				}) : null;
 				await frappe.call({
 					method: PE_RUN_ACTION,
 					args: { docname: frm.doc.name, row_name: row.name, action_key: desc.key, payload_json: payloadJson },

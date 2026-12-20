@@ -9,7 +9,8 @@ from unittest import TestCase
 
 import frappe
 
-from . import linked_create
+from ..doctype.prozess_instanz.prozess_instanz import get_task_action_dialog, run_task_action
+from . import automatic, linked_create
 from .engine import ProcessEngine
 from .linked_create import LinkedCreateTask
 
@@ -65,7 +66,7 @@ class TestLinkedExecution(TestCase):
 		finally:
 			frappe.set_user(self.user)
 
-	def fixture(self, target="ToDo", enabled=True):
+	def fixture(self, target="ToDo", enabled=True, *, mapped=False, predecessor=False, hidden=False):
 		field = "description" if target == "ToDo" else "print_heading"
 		self.values = {field: self.key}
 		config = {
@@ -74,19 +75,39 @@ class TestLinkedExecution(TestCase):
 		}
 		if enabled:
 			config.update(allow_ai_proposals=1, proposal_fields=[field])
+		if mapped:
+			config["prefill_mapping"] = {"priority": "{{ payload.priority }}"}
+		steps, ports = [], []
+		if predecessor:
+			steps.append({"step_key": "review", "titel": "Review", "task_type": "manual_check", "pflicht": 1})
+			if hidden:
+				steps.append({
+					"step_key": "optional", "titel": "Optional", "task_type": "manual_check",
+					"sichtbar_wenn": json.dumps({"all": [{"field": "payload.priority", "op": "==", "value": "Low"}]}),
+				})
+				ports.append({"step_key": "optional", "kind": "step_input", "target": "review"})
+			ports.append({"step_key": "create", "kind": "step_input", "target": steps[-1]["step_key"]})
 		kind = frappe.get_doc({"doctype": "Prozess Typ", "name1": self.key, "label": self.key}).insert()
 		version = frappe.get_doc({
 			"doctype": "Prozess Version", "version_key": self.key, "titel": self.key,
 			"runtime_doctype": linked_create.INSTANCE, "prozess_typ": kind.name, "is_active": 1,
-			"schritte": [{
+			"schritt_io": ports,
+			"payload_field_specs": [{
+				"fieldname": "priority", "label": "Priority", "fieldtype": "Select", "options": "High\nMedium\nLow",
+			}] if mapped or hidden else [],
+			"schritte": steps + [{
 				"step_key": "create", "titel": "Create", "task_type": linked_create.ACTION,
 				"konfig_json": json.dumps(config),
 			}],
 		}).insert()
 		doc = frappe.get_doc({
 			"doctype": linked_create.INSTANCE, "prozess_typ": kind.name,
-			"prozess_version": version.name, "orchestrator_backend": "local", "payload_json": "{}",
+			"prozess_version": version.name, "orchestrator_backend": "local", "payload_json": json.dumps({"priority": "High"} if mapped or hidden else {}),
 		}).insert()
+		if predecessor:
+			doc.aufgaben[0].verantwortlich = "Administrator"
+			doc.save()
+			automatic.start(doc.name)
 		doc.reload()
 		self.instance = doc.name
 		self.engine = ProcessEngine.for_instance(doc)
@@ -126,6 +147,51 @@ class TestLinkedExecution(TestCase):
 		with self.assertRaises(frappe.ValidationError):
 			self.engine.dispatch_local(doc, linked_create.ACTION, payload)
 		self.assertEqual(frappe.db.count("ToDo", self.values), 1)
+
+	def test_stale_manual_dialog(self):
+		doc = self.fixture(mapped=True)
+		row = doc.aufgaben[0]
+		actions = self.engine._get_task_handler(row).runtime_actions(self.engine.config.task_handler_context, doc, row)
+		self.assertEqual([action["key"] for action in actions], ["create_linked"])
+		dialog = get_task_action_dialog(doc.name, row.name, "create_linked")
+		self.assertEqual(next(field["default"] for field in dialog["fields"] if field.get("read_only")), "High")
+		doc.payload_set("priority", "Low")
+		doc.save()
+		payload = {"user_values": self.values, "dialog_revision": dialog["dialog_revision"]}
+		with self.assertRaises(linked_create.TaskUnavailable):
+			run_task_action(doc.name, row.name, "create_linked", json.dumps(payload))
+		self.assertFalse(frappe.db.exists("ToDo", self.values))
+		payload["dialog_revision"] = get_task_action_dialog(doc.name, row.name, "create_linked")["dialog_revision"]
+		run_task_action(doc.name, row.name, "create_linked", json.dumps(payload))
+		self.assertEqual(frappe.db.get_value("ToDo", self.values, "priority"), "Low")
+
+	def test_reopened_predecessor_during_save(self):
+		doc = self.fixture(predecessor=True)
+		first, last = doc.aufgaben
+		run_task_action(doc.name, first.name, "set_done")
+		doc.reload()
+		task = linked_create.resolve(doc, doc.aufgaben[-1])
+		frappe.db.set_value("ToDo", first.todo, "status", "Open")
+		with self.assertRaises(frappe.ValidationError):
+			self.engine.execute_linked_create(task, self.values)
+		self.assertFalse(frappe.db.exists("ToDo", self.values))
+		doc.reload()
+		self.assertFalse(doc.payload("created_record"))
+		self.assertFalse(doc.aufgaben[-1].erfuellt)
+		self.assertEqual(frappe.db.get_value("ToDo", first.todo, "status"), "Open")
+
+	def test_hidden_predecessor_still_requires_visible_ancestors(self):
+		doc = self.fixture(predecessor=True, hidden=True)
+		first, middle, last = doc.aufgaben
+		run_task_action(doc.name, first.name, "set_done")
+		doc.reload()
+		self.assertFalse(doc.aufgaben[1].erfuellt)
+		task = linked_create.resolve(doc, doc.aufgaben[-1])
+		self.assertEqual(set(task.context["predecessors"]), {"review"})
+		run_task_action(doc.name, first.name, "reopen")
+		with self.assertRaises(frappe.ValidationError):
+			self.engine.execute_linked_create(task, self.values)
+		self.assertFalse(frappe.db.exists("ToDo", self.values))
 
 	def test_standard_path_without_opt_in(self):
 		doc = self.fixture(enabled=False)

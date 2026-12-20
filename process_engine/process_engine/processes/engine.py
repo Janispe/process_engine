@@ -766,7 +766,10 @@ class ProcessEngine:
 			doc.save(ignore_permissions=True)
 		elif action == ACTION_CREATE_LINKED_DOC:
 			if linked_create.opted_config(doc, row):
-				return self._create_linked_locked(doc.name, row.name, payload.get("user_values", {}))
+				return self._create_linked_locked(
+					doc.name, row.name, payload.get("user_values", {}),
+					dialog_revision=payload.get("dialog_revision"),
+				)
 			# Phase 5c: erstellt linked doc + schreibt Name in payload_json + Task auf Erledigt.
 			# Task-Type-Guard: nur create_linked_doc-Tasks haben die Methode.
 			if (row.task_type or "").strip() != TASK_TYPE_CREATE_LINKED_DOC:
@@ -824,7 +827,7 @@ class ProcessEngine:
 		)
 
 	@events.process_work
-	def _create_linked_locked(self, name, row_name, values, *, expected=None, proposal_context=None):
+	def _create_linked_locked(self, name, row_name, values, *, expected=None, proposal_context=None, dialog_revision=None):
 		with linked_create.execution(name, row_name):
 			# A consistent read may still see a snapshot from before another
 			# worker committed. Lock both the parent and its child rows.
@@ -834,6 +837,8 @@ class ProcessEngine:
 			engine = ProcessEngine.for_instance(doc)
 			row = engine.get_task_row(doc, row_name)
 			task = linked_create.resolve(doc, row)
+			if dialog_revision is not None and dialog_revision != task.dialog_revision():
+				linked_create.unavailable()
 			if expected is not None and task.context != expected:
 				linked_create.unavailable()
 			if proposal_context is not None and (
