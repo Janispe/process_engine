@@ -722,7 +722,9 @@ class CreateLinkedDocTaskHandler(BaseTaskHandler):
 				# Saving may import an externally reopened predecessor.
 				from .engine import ProcessEngine
 
-				ProcessEngine.for_instance(persisted)._require_task_unlocked(persisted, persisted_row, "create_linked_doc")
+				# The task's own output may legitimately invalidate its start condition.
+				if not ProcessEngine.for_instance(persisted)._predecessors_allow(persisted, persisted_row):
+					unavailable()
 				if bool(persisted_row.todo) != bool(persisted_row.verantwortlich):
 					unavailable()
 				if persisted_row.todo:

@@ -66,7 +66,7 @@ class TestLinkedExecution(TestCase):
 		finally:
 			frappe.set_user(self.user)
 
-	def fixture(self, target="ToDo", enabled=True, *, mapped=False, predecessor=False, hidden=False):
+	def fixture(self, target="ToDo", enabled=True, *, mapped=False, predecessor=False, hidden=False, guard_output=False):
 		field = "description" if target == "ToDo" else "print_heading"
 		self.values = {field: self.key}
 		config = {
@@ -97,6 +97,9 @@ class TestLinkedExecution(TestCase):
 			}] if mapped or hidden else [],
 			"schritte": steps + [{
 				"step_key": "create", "titel": "Create", "task_type": linked_create.ACTION,
+				"freigabe_wenn": json.dumps({"all": [{
+					"field": "payload.created_record", "op": "is_empty",
+				}]}) if guard_output else None,
 				"konfig_json": json.dumps(config),
 			}],
 		}).insert()
@@ -164,6 +167,14 @@ class TestLinkedExecution(TestCase):
 		payload["dialog_revision"] = get_task_action_dialog(doc.name, row.name, "create_linked")["dialog_revision"]
 		run_task_action(doc.name, row.name, "create_linked", json.dumps(payload))
 		self.assertEqual(frappe.db.get_value("ToDo", self.values, "priority"), "Low")
+
+	def test_creation_can_satisfy_its_own_empty_output_condition(self):
+		self.fixture(guard_output=True)
+		result = self.engine.execute_linked_create(self.resolve(), self.values)
+		doc = frappe.get_doc(linked_create.INSTANCE, self.instance)
+		self.assertEqual(doc.payload("created_record"), result["created_name"])
+		self.assertTrue(doc.aufgaben[0].erfuellt)
+		self.assertFalse(self.engine._conditions_allow(doc, doc.aufgaben[0]))
 
 	def test_reopened_predecessor_during_save(self):
 		doc = self.fixture(predecessor=True)

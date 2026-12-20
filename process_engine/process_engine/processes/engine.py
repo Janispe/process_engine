@@ -1286,8 +1286,9 @@ class ProcessEngine:
 		return self._task_visible(doc, row) and self._task_condition(doc, row, "freigabe_wenn") is True
 
 	def _is_task_unlocked(self, doc: Document, row) -> bool:
-		if not self._conditions_allow(doc, row):
-			return False
+		return self._conditions_allow(doc, row) and self._predecessors_allow(doc, row)
+
+	def _predecessors_allow(self, doc: Document, row) -> bool:
 		rows = doc.get(self.config.task_fieldname) or []
 		by_key = {(getattr(r, "step_key", None) or "").strip(): r for r in rows if (getattr(r, "step_key", None) or "").strip()}
 		target = (getattr(row, "step_key", None) or "").strip()
