@@ -275,7 +275,7 @@ function Inspector({
           <div className="insp-field">
             <label>Dokument-Typ-Tag</label>
             <input type="text" value={step.dokument_typ_tag || ""} disabled={readOnly}
-                   placeholder="(z.B. mietvertrag)"
+                   placeholder="(z.B. auftrag)"
                    onChange={(e) => onPatchStep({ dokument_typ_tag: e.target.value })} />
           </div>
         </div>
@@ -381,7 +381,7 @@ function AddStepDialog({ open, existingKeys, onCancel, onAdd }) {
           <div className="insp-field">
             <label>Titel</label>
             <input autoFocus type="text" value={titel} onChange={(e) => setTitel(e.target.value)}
-                   placeholder="z.B. Mietvertrag drucken" />
+                   placeholder="z.B. Auftrag drucken" />
           </div>
           <div className="insp-row">
             <div className="insp-field">

@@ -1,0 +1,249 @@
+"""Neutral input contracts for two opt-in creation tasks."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
+from uuid import uuid4
+from unittest import TestCase
+
+import frappe
+
+from . import linked_create
+from .engine import ProcessEngine
+from .linked_create import LinkedCreateTask
+
+
+class TestLinkedCreate(TestCase):
+	def task(self, target, fields, fixed):
+		return LinkedCreateTask(None, None, {"target_doctype": target}, fields, fixed, {})
+
+	def field(self, kind, **settings):
+		return dict(fieldtype=kind, source="manual", proposable=True, reqd=True, length=60,
+			label="Input", permlevel=0) | settings
+
+	def test_note_with_fixed_category(self):
+		task = self.task("Note", {"title": self.field("Data"), "category": self.field("Data", source="fixed")},
+			{"category": "Example"})
+		self.assertEqual(task.effective_values({"title": "Sample"}, proposal=True),
+			{"title": "Sample", "category": "Example"})
+		with self.assertRaises(frappe.ValidationError):
+			task.effective_values({"title": "Sample", "category": "Other"}, proposal=True)
+
+	def test_task_with_optional_manual_selection(self):
+		task = self.task("ToDo", {"description": self.field("Text Editor"),
+			"priority": self.field("Select", options="High\nLow", proposable=False, reqd=False)}, {})
+		values = {"description": "Sample", "priority": "Low"}
+		self.assertEqual(task.effective_values(values), values)
+		with self.assertRaises(frappe.ValidationError):
+			task.effective_values(values, proposal=True)
+		with self.assertRaises(frappe.ValidationError):
+			task.effective_values({"description": "<b>Sample</b>"}, proposal=True)
+
+
+class TestLinkedExecution(TestCase):
+	def setUp(self):
+		self.key = "sample_" + uuid4().hex[:12]
+		self.user = frappe.session.user
+		frappe.set_user("Administrator")
+		self.addCleanup(self.cleanup)
+
+	def cleanup(self):
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		try:
+			for doctype, filters in (
+				("ToDo", {"description": ["in", [self.key, "Prior " + self.key]]}),
+				("Print Heading", {"print_heading": self.key}),
+				(linked_create.INSTANCE, {"prozess_typ": self.key}),
+				("Prozess Version", {"prozess_typ": self.key}),
+				("Prozess Typ", {"name": self.key}),
+			):
+				for name in frappe.get_all(doctype, filters=filters, pluck="name"):
+					frappe.delete_doc(doctype, name, force=True)
+			frappe.db.commit()
+		finally:
+			frappe.set_user(self.user)
+
+	def fixture(self, target="ToDo", enabled=True):
+		field = "description" if target == "ToDo" else "print_heading"
+		self.values = {field: self.key}
+		config = {
+			"target_doctype": target, "store_in_payload_field": "created_record",
+			"dialog_fields": [{"fieldname": field}],
+		}
+		if enabled:
+			config.update(allow_ai_proposals=1, proposal_fields=[field])
+		kind = frappe.get_doc({"doctype": "Prozess Typ", "name1": self.key, "label": self.key}).insert()
+		version = frappe.get_doc({
+			"doctype": "Prozess Version", "version_key": self.key, "titel": self.key,
+			"runtime_doctype": linked_create.INSTANCE, "prozess_typ": kind.name, "is_active": 1,
+			"schritte": [{
+				"step_key": "create", "titel": "Create", "task_type": linked_create.ACTION,
+				"konfig_json": json.dumps(config),
+			}],
+		}).insert()
+		doc = frappe.get_doc({
+			"doctype": linked_create.INSTANCE, "prozess_typ": kind.name,
+			"prozess_version": version.name, "orchestrator_backend": "local", "payload_json": "{}",
+		}).insert()
+		doc.reload()
+		self.instance = doc.name
+		self.engine = ProcessEngine.for_instance(doc)
+		return doc
+
+	def resolve(self):
+		doc = frappe.get_doc(linked_create.INSTANCE, self.instance)
+		return linked_create.resolve(doc, doc.aufgaben[0])
+
+	def test_create_heading_and_reject_replay(self):
+		self.fixture("Print Heading")
+		task = self.resolve()
+		with self.assertRaises(linked_create.TaskUnavailable):
+			self.engine.execute_linked_create(task, self.values, proposal_context=task.context | {"version": "old"})
+		with self.assertRaises(frappe.ValidationError):
+			self.engine.execute_linked_create(task, self.values | {"owner": "Guest"})
+		with linked_create.request_transaction():
+			result = self.engine.execute_linked_create(task, self.values, proposal_context=task.context)
+		self.assertEqual(result["created_doctype"], "Print Heading")
+		self.assertTrue(frappe.db.exists("Print Heading", self.values))
+		with self.assertRaises(linked_create.TaskUnavailable):
+			self.engine.execute_linked_create(task, self.values)
+
+	def test_instance_access_is_rechecked(self):
+		self.fixture()
+		task = self.resolve()
+		frappe.set_user("Guest")
+		with self.assertRaises(frappe.PermissionError):
+			self.engine.execute_linked_create(task, self.values)
+		self.assertFalse(frappe.db.exists("ToDo", self.values))
+
+	def test_manual_paths(self):
+		doc = self.fixture()
+		payload = {"row_name": doc.aufgaben[0].name, "user_values": self.values}
+		result = self.engine.dispatch_local(doc, linked_create.ACTION, payload)
+		self.assertEqual(doc.payload("created_record"), result["meta"]["created_name"])
+		with self.assertRaises(frappe.ValidationError):
+			self.engine.dispatch_local(doc, linked_create.ACTION, payload)
+		self.assertEqual(frappe.db.count("ToDo", self.values), 1)
+
+	def test_standard_path_without_opt_in(self):
+		doc = self.fixture(enabled=False)
+		self.assertFalse(linked_create.opted_config(doc, doc.aufgaben[0]))
+		result = self.engine.dispatch_local(doc, linked_create.ACTION, {
+			"row_name": doc.aufgaben[0].name, "user_values": self.values,
+		})
+		self.assertEqual(doc.payload("created_record"), result["meta"]["created_name"])
+
+	def test_outer_scope_can_undo_successful_execution(self):
+		self.fixture()
+		task = self.resolve()
+		calls = []
+		frappe.db.after_commit.add(lambda: calls.append("prior"))
+		with self.assertRaises(RuntimeError):
+			with linked_create.request_transaction():
+				self.engine.execute_linked_create(task, self.values)
+				self.assertTrue(frappe.db.exists("ToDo", self.values))
+				frappe.db.after_commit.add(lambda: calls.append("discard"))
+				raise RuntimeError("outer failure")
+		self.assertEqual(calls, [])
+		self.assertFalse(frappe.db.exists("ToDo", self.values))
+		self.assertEqual(self.resolve().context, task.context)
+		frappe.db.commit()
+		self.assertEqual(calls, ["prior"])
+
+	def test_recursive_execution_during_save_is_refused(self):
+		doc = self.fixture()
+		task = self.resolve()
+		original = type(doc).save
+
+		def recursive_save(instance, *args, **kwargs):
+			with self.assertRaises(linked_create.TaskUnavailable):
+				self.engine.execute_linked_create(task, self.values)
+			return original(instance, *args, **kwargs)
+
+		with patch.object(type(doc), "save", recursive_save):
+			self.engine.execute_linked_create(task, self.values)
+		self.assertEqual(frappe.db.count("ToDo", self.values), 1)
+
+	def test_caught_failure_preserves_caller_work(self):
+		doc = self.fixture()
+		task = self.resolve()
+		previous = frappe.get_doc({"doctype": "ToDo", "description": "Prior " + self.key}).insert()
+		calls = []
+		db = frappe.local.db
+		queues = (db.before_commit, db.after_commit, db.before_rollback, db.after_rollback)
+		for queue in queues:
+			queue.add(lambda: calls.append("prior"))
+		before = [tuple(queue._functions) for queue in queues]
+		writes = db.transaction_writes
+		original = type(doc).save
+
+		def fail(instance, *args, **kwargs):
+			self.assertTrue(frappe.db.exists("ToDo", self.values))
+			for queue in queues:
+				queue.add(lambda: calls.append("unexpected"))
+			if stage == "insert":
+				raise RuntimeError("after insert")
+			result = original(instance, *args, **kwargs)
+			self.assertEqual(frappe.db.get_value("Prozess Aufgabe", task.row.name, "status"), "Erledigt")
+			if stage == "save":
+				raise RuntimeError("after process save")
+			with self.assertRaises(frappe.ValidationError):
+				frappe.db.commit()
+			return result
+
+		for stage in ("insert", "save", "commit"):
+			with self.subTest(stage=stage), patch.object(type(doc), "save", fail):
+				with self.assertRaises(frappe.ValidationError if stage == "commit" else RuntimeError):
+					self.engine.execute_linked_create(task, self.values)
+				self.assertFalse(frappe.db.exists("ToDo", self.values))
+				self.assertTrue(frappe.db.exists("ToDo", previous.name))
+				self.assertEqual(self.resolve().context, task.context)
+				self.assertEqual(calls, [])
+				self.assertEqual([tuple(queue._functions) for queue in queues], before)
+				self.assertEqual(db.transaction_writes, writes)
+		frappe.db.rollback()
+		self.assertEqual(calls, ["prior", "prior"])
+
+	def test_parallel_creation_from_two_old_snapshots(self):
+		self.fixture()
+		frappe.db.commit()
+		site, path = frappe.local.site, frappe.local.sites_path
+		ready = Barrier(2, timeout=30)
+
+		def create():
+			frappe.init(site=site, sites_path=path)
+			try:
+				frappe.connect()
+				frappe.set_user("Administrator")
+				frappe.db.sql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+				frappe.db.rollback()
+				connection = frappe.db.sql("select connection_id()")[0][0]
+				setting = "SHOW SESSION VARIABLES LIKE 'innodb_snapshot_isolation'"
+				initial = frappe.db.sql(setting)
+				task = self.resolve()
+				engine = ProcessEngine.for_instance(task.doc)
+				prior = frappe.get_doc({"doctype": "ToDo", "description": "Prior " + self.key}).insert()
+				ready.wait()
+				try:
+					result = engine.execute_linked_create(task, self.values)
+				except linked_create.TaskUnavailable:
+					self.assertTrue(frappe.db.exists("ToDo", prior.name))
+					# The consistent read still sees the pre-commit child row.
+					self.assertEqual(self.resolve().row.status, "Offen")
+					result = None
+				self.assertEqual(frappe.db.sql(setting), initial)
+				frappe.db.commit()
+				return connection, result
+			finally:
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			results = list(pool.map(lambda _: create(), range(2)))
+		self.assertNotEqual(results[0][0], results[1][0])
+		created = [result["created_name"] for _, result in results if result]
+		self.assertEqual(len(created), 1)
+		self.assertEqual(frappe.db.count("ToDo", {"description": "Prior " + self.key}), 2)
+		self.assertEqual(frappe.get_all("ToDo", filters=self.values, pluck="name"), created)
+		self.assertEqual(frappe.get_doc(linked_create.INSTANCE, self.instance).payload("created_record"), created[0])

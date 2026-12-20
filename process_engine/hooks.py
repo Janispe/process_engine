@@ -65,3 +65,10 @@ doc_events = {
 		for event in ("after_insert", "on_update", "on_submit", "on_cancel", "on_update_after_submit")
 	}
 }
+
+# Parent saves already validate and persist these rows through the version controller.
+_linked_create_version_guard = "process_engine.process_engine.processes.linked_create.protect_version_child"
+doc_events.update({
+	doctype: {"validate": _linked_create_version_guard, "on_trash": _linked_create_version_guard}
+	for doctype in ("Prozess Schritt", "Prozess Schritt IO", "Prozess Schritt Kante", "Prozess Field Spec")
+})
