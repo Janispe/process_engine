@@ -497,6 +497,15 @@ def persist_result(doc, row, output, name):
 		_active_result.reset(token)
 
 
+def is_persisting_result(doc, row):
+	"""Only this checked write may complete a step hidden by its own output."""
+	active = _active_result.get()
+	if not active:
+		return False
+	instance, row_name, output, name = active
+	return instance is doc and row.name == row_name and _payload(doc).get(output) == name
+
+
 def _row_value(row, key):
 	value = row.get(key)
 	if key in ("pflicht", "erfuellt"):

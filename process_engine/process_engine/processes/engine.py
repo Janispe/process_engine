@@ -1125,7 +1125,7 @@ class ProcessEngine:
 		for row in doc.get(self.config.task_fieldname) or []:
 			if automatic.enabled(self, doc, row):
 				continue
-			if not self._task_visible(doc, row):
+			if not self._task_visible(doc, row) and not linked_create.is_persisting_result(doc, row):
 				continue
 			handler = self._get_task_handler(row)
 			res = handler.is_fulfilled(self.config.task_handler_context, doc, row)

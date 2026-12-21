@@ -66,7 +66,7 @@ class TestLinkedExecution(TestCase):
 		finally:
 			frappe.set_user(self.user)
 
-	def fixture(self, target="ToDo", enabled=True, *, mapped=False, predecessor=False, hidden=False, guard_output=False):
+	def fixture(self, target="ToDo", enabled=True, *, mapped=False, predecessor=False, hidden=False, output_condition=None):
 		field = "description" if target == "ToDo" else "print_heading"
 		self.values = {field: self.key}
 		config = {
@@ -97,9 +97,9 @@ class TestLinkedExecution(TestCase):
 			}] if mapped or hidden else [],
 			"schritte": steps + [{
 				"step_key": "create", "titel": "Create", "task_type": linked_create.ACTION,
-				"freigabe_wenn": json.dumps({"all": [{
+				**({output_condition: json.dumps({"all": [{
 					"field": "payload.created_record", "op": "is_empty",
-				}]}) if guard_output else None,
+				}]})} if output_condition else {}),
 				"konfig_json": json.dumps(config),
 			}],
 		}).insert()
@@ -169,15 +169,16 @@ class TestLinkedExecution(TestCase):
 		self.assertEqual(frappe.db.get_value("ToDo", self.values, "priority"), "Low")
 
 	def test_creation_can_satisfy_its_own_empty_output_condition(self):
-		self.fixture(guard_output=True)
+		self.fixture(output_condition="freigabe_wenn")
 		result = self.engine.execute_linked_create(self.resolve(), self.values)
 		doc = frappe.get_doc(linked_create.INSTANCE, self.instance)
 		self.assertEqual(doc.payload("created_record"), result["created_name"])
 		self.assertTrue(doc.aufgaben[0].erfuellt)
+		self.assertTrue(self.engine._task_visible(doc, doc.aufgaben[0]))
 		self.assertFalse(self.engine._conditions_allow(doc, doc.aufgaben[0]))
 
 	def test_assignment_stays_closed_after_output_changes_start_condition(self):
-		doc = self.fixture(guard_output=True)
+		doc = self.fixture(output_condition="freigabe_wenn")
 		doc.aufgaben[0].verantwortlich = "Administrator"
 		doc.save()
 		todo = doc.aufgaben[0].todo
@@ -192,9 +193,49 @@ class TestLinkedExecution(TestCase):
 			self.assertEqual(doc.aufgaben[0].todo, todo)
 			self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Closed")
 
+	def test_visibility_can_end_on_creation(self):
+		self.check_self_hiding_creation(assigned=False)
+
+	def test_visibility_can_end_on_creation_with_assignment(self):
+		self.check_self_hiding_creation(assigned=True)
+
+	def check_self_hiding_creation(self, *, assigned):
+		doc = self.fixture(output_condition="sichtbar_wenn")
+		if assigned:
+			doc.aufgaben[0].verantwortlich = "Administrator"
+			doc.save()
+		todo = doc.aufgaben[0].todo
+		self.assertEqual(bool(todo), assigned)
+		self.assertTrue(self.engine._task_visible(doc, doc.aufgaben[0]))
+		task = self.resolve()
+		result = self.engine.execute_linked_create(task, self.values)
+		doc.reload()
+		self.assertFalse(self.engine._task_visible(doc, doc.aufgaben[0]))
+		doc.save()
+		doc.reload()
+		row = doc.aufgaben[0]
+		self.assertEqual(doc.payload("created_record"), result["created_name"])
+		self.assertEqual(json.loads(row.result_json), {"created": result["created_name"]})
+		self.assertEqual(row.status, "Erledigt")
+		self.assertTrue(row.erfuellt)
+		self.assertEqual(row.erfuellt_von, frappe.session.user)
+		self.assertTrue(row.erfuellt_am)
+		if assigned:
+			self.assertEqual(row.todo, todo)
+			self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Closed")
+		with self.assertRaises(frappe.ValidationError):
+			self.engine.execute_linked_create(task, self.values)
+		self.assertEqual(frappe.db.count("ToDo", self.values), 1)
+
 	def test_reopened_predecessor_during_save(self):
-		doc = self.fixture(predecessor=True)
-		first, last = doc.aufgaben
+		self.check_reopened_predecessor(hidden=False)
+
+	def test_reopened_ancestor_behind_hidden_step_during_save(self):
+		self.check_reopened_predecessor(hidden=True)
+
+	def check_reopened_predecessor(self, *, hidden):
+		doc = self.fixture(predecessor=True, hidden=hidden)
+		first = doc.aufgaben[0]
 		run_task_action(doc.name, first.name, "set_done")
 		doc.reload()
 		task = linked_create.resolve(doc, doc.aufgaben[-1])
