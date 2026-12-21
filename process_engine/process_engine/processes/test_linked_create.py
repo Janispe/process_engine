@@ -9,7 +9,7 @@ from unittest import TestCase
 
 import frappe
 
-from ..doctype.prozess_instanz.prozess_instanz import get_task_action_dialog, run_task_action
+from ..doctype.prozess_instanz.prozess_instanz import dispatch_workflow_action, get_task_action_dialog, run_task_action
 from . import automatic, linked_create
 from .engine import ProcessEngine
 from .linked_create import LinkedCreateTask
@@ -145,6 +145,7 @@ class TestLinkedExecution(TestCase):
 	def test_manual_paths(self):
 		doc = self.fixture()
 		payload = {"row_name": doc.aufgaben[0].name, "user_values": self.values}
+		payload["dialog_revision"] = get_task_action_dialog(doc.name, payload["row_name"], "create_linked")["dialog_revision"]
 		result = self.engine.dispatch_local(doc, linked_create.ACTION, payload)
 		self.assertEqual(doc.payload("created_record"), result["meta"]["created_name"])
 		with self.assertRaises(frappe.ValidationError):
@@ -160,10 +161,24 @@ class TestLinkedExecution(TestCase):
 		self.assertEqual(next(field["default"] for field in dialog["fields"] if field.get("read_only")), "High")
 		doc.payload_set("priority", "Low")
 		doc.save()
-		payload = {"user_values": self.values, "dialog_revision": dialog["dialog_revision"]}
-		with self.assertRaises(linked_create.TaskUnavailable):
-			run_task_action(doc.name, row.name, "create_linked", json.dumps(payload))
-		self.assertFalse(frappe.db.exists("ToDo", self.values))
+		for endpoint in ("run_task_action", "dispatch_workflow_action"):
+			for extra in [{}, *({"dialog_revision": value} for value in (
+				None, "", " ", 1, True, [], {}, "0" * 64, dialog["dialog_revision"],
+			))]:
+				with self.subTest(endpoint=endpoint, extra=extra):
+					payload = {"user_values": self.values, **extra}
+					with self.assertRaises(linked_create.TaskUnavailable):
+						if endpoint == "run_task_action":
+							run_task_action(doc.name, row.name, "create_linked", json.dumps(payload))
+						else:
+							payload["row_name"] = row.name
+							dispatch_workflow_action(doc.name, linked_create.ACTION, json.dumps(payload))
+					doc.reload()
+					self.assertFalse(frappe.db.exists("ToDo", self.values))
+					self.assertFalse(doc.payload("created_record"))
+					self.assertFalse(doc.aufgaben[0].result_json)
+					self.assertFalse(doc.aufgaben[0].erfuellt)
+		payload = {"user_values": self.values}
 		payload["dialog_revision"] = get_task_action_dialog(doc.name, row.name, "create_linked")["dialog_revision"]
 		run_task_action(doc.name, row.name, "create_linked", json.dumps(payload))
 		self.assertEqual(frappe.db.get_value("ToDo", self.values, "priority"), "Low")
@@ -474,3 +489,120 @@ class TestLinkedExecution(TestCase):
 		with ThreadPoolExecutor(max_workers=2) as pool:
 			results = list(pool.map(compete, range(2)))
 		self.assertCountEqual(results, [("victim", ["rollback"]), ("winner", ["commit"])])
+
+	def creation_chain(self, *, visible=False, successor=True, independent=False, enabled=True):
+		empty = {"field": "payload.created_record", "op": "is_empty"}
+		approved = {"field": "payload.approved", "op": "==", "value": "yes"}
+		config = {
+			"target_doctype": "ToDo", "store_in_payload_field": "created_record",
+			"dialog_fields": [{"fieldname": "description", "fieldtype": "Text Editor"}],
+		}
+		if enabled:
+			config.update(allow_ai_proposals=1, proposal_fields=["description"])
+		create = {
+			"step_key": "create", "titel": "Create", "task_type": linked_create.ACTION, "pflicht": 1,
+			"konfig_json": json.dumps(config),
+		}
+		if visible:
+			create["sichtbar_wenn"] = json.dumps({"all": [empty]})
+		else:
+			create["freigabe_wenn"] = json.dumps({"all": [empty, approved] if independent else [empty]})
+		steps = [{"step_key": "review", "titel": "Review", "task_type": "manual_check", "pflicht": 1}, create]
+		ports = [{"step_key": "create", "kind": "step_input", "target": "review"}]
+		if successor:
+			steps.append({"step_key": "finish", "titel": "Finish", "task_type": "manual_check", "pflicht": 1})
+			ports.append({"step_key": "finish", "kind": "step_input", "target": "create"})
+		kind = frappe.get_doc({"doctype": "Prozess Typ", "name1": self.key, "label": self.key}).insert()
+		version = frappe.get_doc({
+			"doctype": "Prozess Version", "version_key": self.key, "titel": self.key,
+			"runtime_doctype": linked_create.INSTANCE, "prozess_typ": kind.name, "is_active": 1,
+			"schritte": steps, "schritt_io": ports,
+			"payload_field_specs": [{"fieldname": "approved", "fieldtype": "Data", "label": "Approved"}],
+		}).insert()
+		doc = frappe.get_doc({
+			"doctype": linked_create.INSTANCE, "prozess_typ": kind.name,
+			"prozess_version": version.name, "orchestrator_backend": "local",
+			"payload_json": json.dumps({"approved": "yes"}),
+		}).insert()
+		if enabled:
+			doc.aufgaben[1].verantwortlich = "Administrator"
+			doc.save()
+		automatic.start(doc.name)
+		doc.reload()
+		self.engine = ProcessEngine.for_instance(doc)
+		first, create = doc.aufgaben[:2]
+		self.assertFalse(self.engine._is_task_unlocked(doc, create))
+		run_task_action(doc.name, first.name, "set_done")
+		doc.reload()
+		create = doc.aufgaben[1]
+		todo = create.todo
+		values = {"description": self.key}
+		if enabled:
+			self.assertTrue(todo)
+			dialog = get_task_action_dialog(doc.name, create.name, "create_linked")
+			dispatch_workflow_action(doc.name, linked_create.ACTION, json.dumps({
+				"row_name": create.name, "user_values": values, "dialog_revision": dialog["dialog_revision"],
+			}))
+		else:
+			dispatch_workflow_action(doc.name, linked_create.ACTION, json.dumps({"row_name": create.name, "user_values": values}))
+		doc.reload()
+		create = doc.aufgaben[1]
+		self.assertTrue(create.pflicht)
+		self.assertTrue(create.erfuellt)
+		self.assertEqual(create.status, "Erledigt")
+		self.assertTrue(doc.payload("created_record"))
+		self.assertEqual(self.engine._task_visible(doc, create), not visible)
+		if enabled:
+			self.assertEqual(create.todo, todo)
+			self.assertEqual(frappe.db.get_value("ToDo", todo, "status"), "Closed")
+		return doc
+
+	def complete_normally(self, doc):
+		self.engine.dispatch_workflow_action(doc.name, "to_review")
+		self.engine.dispatch_workflow_action(doc.name, "complete")
+		doc.reload()
+		self.assertEqual(doc.status, "Abgeschlossen")
+		self.assertEqual(doc.docstatus, 1)
+		self.assertEqual(frappe.db.count("ToDo", {"description": self.key}), 1)
+
+	def test_required_creation_can_complete_without_successor(self):
+		self.complete_normally(self.creation_chain(successor=False))
+
+	def test_required_creation_releases_successor(self):
+		doc = self.creation_chain()
+		last = doc.aufgaben[-1]
+		self.assertTrue(last.pflicht)
+		self.assertTrue(self.engine._is_task_unlocked(doc, last))
+		run_task_action(doc.name, last.name, "set_done")
+		self.complete_normally(doc)
+
+	def test_required_self_hiding_creation_releases_successor(self):
+		doc = self.creation_chain(visible=True)
+		run_task_action(doc.name, doc.aufgaben[-1].name, "set_done")
+		self.complete_normally(doc)
+
+	def test_reopened_review_still_blocks_through_completed_creation(self):
+		doc = self.creation_chain()
+		run_task_action(doc.name, doc.aufgaben[0].name, "reopen")
+		doc.reload()
+		self.assertFalse(self.engine._is_task_unlocked(doc, doc.aufgaben[-1]))
+		with self.assertRaises(frappe.ValidationError):
+			run_task_action(doc.name, doc.aufgaben[-1].name, "set_done")
+		with self.assertRaises(frappe.ValidationError):
+			self.engine.validate_completion(doc)
+
+	def test_independent_release_condition_still_blocks(self):
+		doc = self.creation_chain(independent=True)
+		doc.payload_set("approved", "no")
+		doc.save()
+		doc.reload()
+		self.assertFalse(self.engine._is_task_unlocked(doc, doc.aufgaben[-1]))
+		with self.assertRaises(frappe.ValidationError):
+			run_task_action(doc.name, doc.aufgaben[-1].name, "set_done")
+		blockers = self.engine.validate_completion(doc, raise_exception=False).blockers
+		self.assertTrue(any("Create" in message for message in blockers))
+
+	def test_legacy_creation_keeps_its_live_release_condition(self):
+		doc = self.creation_chain(enabled=False)
+		self.assertFalse(self.engine._is_task_unlocked(doc, doc.aufgaben[-1]))
+		self.assertTrue(self.engine.validate_completion(doc, raise_exception=False).blockers)

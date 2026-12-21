@@ -44,7 +44,7 @@ async function render(t, { unlocked, withInput = false, linked = false, extensio
           } };
         }
         if (method === rpc + "get_task_action_dialog") return { message: {
-          dialog_revision: "revision", fields: [{ fieldname: "description", label: "Description", reqd: 1 }],
+          dialog_revision: "ab".repeat(32), fields: [{ fieldname: "description", label: "Description", reqd: 1 }],
         } };
         if (method !== rpc + "run_task_action") throw new Error(method);
         window.dispatches++;
@@ -132,6 +132,6 @@ test("linked dialog submits the selected creation action with its displayed revi
   assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), {
     method: rpc + "run_task_action",
     args: { docname: "sample", row_name: "row", action_key: "create_linked",
-      payload_json: JSON.stringify({ user_values: { description: "Review" }, dialog_revision: "revision" }) },
+      payload_json: JSON.stringify({ user_values: { description: "Review" }, dialog_revision: "ab".repeat(32) }) },
   });
 });

@@ -552,6 +552,13 @@ class ProcessEngine:
 			except Exception:
 				payload = {}
 
+		if action == ACTION_CREATE_LINKED_DOC:
+			row = self.get_task_row(doc, payload.get("row_name") or payload.get("aufgabe_row_name"))
+			if linked_create.opted_config(doc, row):
+				revision = payload.get("dialog_revision")
+				if not isinstance(revision, str) or revision != linked_create.resolve(doc, row).dialog_revision():
+					linked_create.unavailable()
+
 		if self.is_temporal_backend(doc):
 			if action == ACTION_SET_TASK_STATUS:
 				row = self.get_task_row(doc, payload.get("row_name") or payload.get("aufgabe_row_name"))
@@ -837,7 +844,7 @@ class ProcessEngine:
 			engine = ProcessEngine.for_instance(doc)
 			row = engine.get_task_row(doc, row_name)
 			task = linked_create.resolve(doc, row)
-			if dialog_revision is not None and dialog_revision != task.dialog_revision():
+			if expected is None and dialog_revision != task.dialog_revision():
 				linked_create.unavailable()
 			if expected is not None and task.context != expected:
 				linked_create.unavailable()
@@ -1220,7 +1227,10 @@ class ProcessEngine:
 			res = self._get_task_handler(row).is_fulfilled(self.config.task_handler_context, doc, row)
 			if row.pflicht and not res.fulfilled:
 				blockers.append(_("Pflichtaufgabe fachlich nicht erfuellt: {0}").format(row.aufgabe))
-			if row.pflicht and not self._is_task_unlocked(doc, row):
+			if row.pflicht and (
+				self._task_condition(doc, row, "freigabe_wenn", completed=True) is not True
+				or not self._predecessors_allow(doc, row)
+			):
 				blockers.append(_("Pflichtaufgabe noch nicht freigegeben: {0}").format(row.aufgabe))
 		blockers.extend(self._payload_required_blockers(doc))
 		for fn in self.config.completion_blockers:
@@ -1268,7 +1278,7 @@ class ProcessEngine:
 			return None
 		return next((step for step in version.get("schritte") or [] if (step.step_key or "").strip() == row.step_key.strip()), None)
 
-	def _task_condition(self, doc, row, field):
+	def _task_condition(self, doc, row, field, *, completed=False):
 		step = self.step_definition(doc, row)
 		if step is None:
 			return None if doc.get(self.config.process_version_fieldname) else True
@@ -1280,7 +1290,23 @@ class ProcessEngine:
 		except ValueError:
 			# Invalid legacy visibility must not silently waive a mandatory task.
 			return None
-		return conditions.matches(condition, conditions.document_values(doc), conditions.process_payload(doc))
+		payload = conditions.process_payload(doc)
+		if completed and field == "freigabe_wenn" and row.task_type == TASK_TYPE_CREATE_LINKED_DOC:
+			# Only the empty-output prerequisite is consumed by successful creation.
+			# Evaluate all remaining rules against current values, including for successors.
+			config = extract_task_config(step)
+			output = config.get("store_in_payload_field")
+			if (doc.doctype == linked_create.INSTANCE and config.get("allow_ai_proposals")
+				and output and payload.get(output) and row.erfuellt and row.status == TODO_STATUS_ERLEDIGT):
+				try:
+					result = json.loads(row.result_json)
+				except (TypeError, ValueError):
+					return False
+				if result == {"created": payload[output]}:
+					group, rules = condition
+					guard = {"field": f"payload.{output}", "op": "is_empty"}
+					condition = group, [rule for rule in rules if rule != guard]
+		return conditions.matches(condition, conditions.document_values(doc), payload)
 
 	def _task_visible(self, doc, row):
 		return self._task_condition(doc, row, "sichtbar_wenn") is True
@@ -1336,7 +1362,7 @@ class ProcessEngine:
 					return False
 				if visible and (
 					not getattr(parent_row, "erfuellt", 0)
-					or self._task_condition(doc, parent_row, "freigabe_wenn") is not True
+					or self._task_condition(doc, parent_row, "freigabe_wenn", completed=True) is not True
 				):
 					return False
 				stack.append(d_stripped)
