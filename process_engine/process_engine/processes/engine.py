@@ -30,6 +30,7 @@ from process_engine.process_engine.integrations.temporal.orchestrator import (
 	dispatch_action_and_wait,
 	ensure_workflow_started,
 )
+from process_engine.process_engine.processes import linked_create
 from process_engine.process_engine.processes.task_registry import (
 	TASK_TYPE_CREATE_LINKED_DOC,
 	TASK_TYPE_MANUAL_CHECK,
@@ -466,14 +467,23 @@ class ProcessEngine:
 		deadlines.sync(self, doc)
 		self._sync_runtime_timestamps(doc)
 		# Hooks and fulfillment checks can change both conditions and predecessors.
+		engine_owned = {row.step_key for row in linked_create.opted_rows(doc)}
 		for row in doc.get(self.config.task_fieldname) or []:
-			self._sync_todo_from_row(doc, row)
+			if row.step_key not in engine_owned:
+				self._sync_todo_from_row(doc, row)
 		if (doc.get(self.config.status_fieldname) or "").strip() in {STATUS_ABGESCHLOSSEN, STATUS_ABGESCHLOSSEN_BYPASS}:
 			self.validate_completion(doc)
 
 	@events.process_work
 	def after_insert(self, doc: Document) -> None:
 		self._ensure_task_detail_rows(doc)
+		rows = linked_create.opted_rows(doc)
+		self.sync_linked_create_assignments(doc, rows)
+		# Assignments link back to the instance, so on insert they are created only
+		# after the parent and its child rows exist.
+		for row in rows:
+			if row.todo:
+				frappe.db.set_value(row.doctype, row.name, "todo", row.todo, update_modified=False)
 		if self.is_temporal_backend(doc):
 			ensure_workflow_started(doc, actor=frappe.session.user)
 
@@ -532,6 +542,7 @@ class ProcessEngine:
 	def dispatch_workflow_action(self, docname: str, action: str, payload_json: str | None = None, timeout_seconds: int = 5) -> dict:
 		doc = frappe.get_doc(self.config.doctype, docname)
 		doc.check_permission("write")
+		action = (action or "").strip()
 		payload = {}
 		if payload_json:
 			try:
@@ -541,7 +552,18 @@ class ProcessEngine:
 			except Exception:
 				payload = {}
 
+		if action == ACTION_CREATE_LINKED_DOC:
+			row = self.get_task_row(doc, payload.get("row_name") or payload.get("aufgabe_row_name"))
+			if linked_create.opted_config(doc, row):
+				revision = payload.get("dialog_revision")
+				if not isinstance(revision, str) or revision != linked_create.resolve(doc, row).dialog_revision():
+					linked_create.unavailable()
+
 		if self.is_temporal_backend(doc):
+			if action == ACTION_SET_TASK_STATUS:
+				row = self.get_task_row(doc, payload.get("row_name") or payload.get("aufgabe_row_name"))
+				if linked_create.opted_config(doc, row):
+					linked_create.unavailable()
 			return dispatch_action_and_wait(
 				doctype=doc.doctype,
 				docname=doc.name,
@@ -551,7 +573,14 @@ class ProcessEngine:
 				timeout_seconds=timeout_seconds,
 			)
 
-		res = self.dispatch_local(doc, (action or "").strip(), payload, actor=frappe.session.user)
+		try:
+			res = self.dispatch_local(doc, action, payload, actor=frappe.session.user)
+		except frappe.QueryDeadlockError:
+			if action != ACTION_CREATE_LINKED_DOC:
+				raise
+			raise linked_create.LinkedCreateConflict(
+				_("Die Erstellaufgabe wurde gleichzeitig geändert. Bitte neu laden.")
+			) from None
 		if not res.get("ok"):
 			frappe.throw(res.get("message") or _("Workflow-Aktion fehlgeschlagen."))
 		doc.reload()
@@ -703,6 +732,8 @@ class ProcessEngine:
 		handler = self._get_task_handler(row)
 		res: dict[str, Any] = {}
 		if action == ACTION_SET_TASK_STATUS:
+			if linked_create.opted_config(doc, row):
+				linked_create.unavailable()
 			target_status = (payload.get("status") or "Offen").strip()
 			if target_status not in {"Offen", "In Arbeit", "Erledigt"}:
 				frappe.throw(f"Ungueltiger Aufgabenstatus: {target_status}")
@@ -741,6 +772,11 @@ class ProcessEngine:
 			doc.flags.from_temporal_activity = True
 			doc.save(ignore_permissions=True)
 		elif action == ACTION_CREATE_LINKED_DOC:
+			if linked_create.opted_config(doc, row):
+				return self._create_linked_locked(
+					doc.name, row.name, payload.get("user_values", {}),
+					dialog_revision=payload.get("dialog_revision"),
+				)
 			# Phase 5c: erstellt linked doc + schreibt Name in payload_json + Task auf Erledigt.
 			# Task-Type-Guard: nur create_linked_doc-Tasks haben die Methode.
 			if (row.task_type or "").strip() != TASK_TYPE_CREATE_LINKED_DOC:
@@ -790,6 +826,34 @@ class ProcessEngine:
 		except Exception:
 			frappe.db.rollback(save_point=point)
 			raise
+
+	def execute_linked_create(self, task, values, *, proposal_context=None):
+		"""Revalidate a previously resolved task, even for direct callers."""
+		return self._create_linked_locked(
+			task.doc.name, task.row.name, values, expected=task.context, proposal_context=proposal_context,
+		)
+
+	@events.process_work
+	def _create_linked_locked(self, name, row_name, values, *, expected=None, proposal_context=None, dialog_revision=None):
+		with linked_create.execution(name, row_name):
+			# A consistent read may still see a snapshot from before another
+			# worker committed. Lock both the parent and its child rows.
+			doc = linked_create.locked_instance(name)
+			doc.check_permission("read")
+			doc.check_permission("write")
+			engine = ProcessEngine.for_instance(doc)
+			row = engine.get_task_row(doc, row_name)
+			task = linked_create.resolve(doc, row)
+			if expected is None and dialog_revision != task.dialog_revision():
+				linked_create.unavailable()
+			if expected is not None and task.context != expected:
+				linked_create.unavailable()
+			if proposal_context is not None and (
+				doc.orchestrator_backend != BACKEND_LOCAL or proposal_context != task.context
+			):
+				linked_create.unavailable()
+			effective = task.effective_values(values, proposal=proposal_context is not None, permission="write")
+			return engine._get_task_handler(row).create_checked(task, effective)
 
 	def _persist_status_action(self, doc: Document, *, target_status: str, action: str, payload: dict[str, Any], actor: str) -> None:
 		doc.flags.from_temporal_activity = True
@@ -935,6 +999,7 @@ class ProcessEngine:
 		before = doc.get_doc_before_save()
 		field = self.config.task_fieldname
 		previous = {r.name: r.todo for r in before.get(field) or []} if before else {}
+		engine_owned = {row.step_key for row in linked_create.opted_rows(doc)}
 		seen = set()
 		for row in doc.get(field) or []:
 			if (row.todo or None) != (previous.get(row.name) or None) or (row.todo and row.todo in seen):
@@ -942,6 +1007,8 @@ class ProcessEngine:
 			if not row.todo:
 				continue
 			seen.add(row.todo)
+			if row.step_key in engine_owned:
+				continue
 			if row.task_type == deadlines.WAIT or automatic.enabled(self, doc, row):
 				continue
 			todo = self._linked_todo(doc, row.todo)
@@ -952,14 +1019,19 @@ class ProcessEngine:
 			elif todo.status in {"Open", "Cancelled", None} and row.status == TODO_STATUS_ERLEDIGT:
 				row.status = TODO_STATUS_OFFEN
 
-	def _sync_todo_from_row(self, doc: Document, row) -> None:
+	def sync_linked_create_assignments(self, doc: Document, rows) -> None:
+		"""Synchronize the assignment identified by each verified Engine row."""
+		for row in rows:
+			self._sync_todo_from_row(doc, row, checked_create=True)
+
+	def _sync_todo_from_row(self, doc: Document, row, *, checked_create=False) -> None:
 		if not doc.name or automatic.enabled(self, doc, row):
 			return
 		todo_name = (row.todo or "").strip()
 		todo_doc = self._linked_todo(doc, row.todo) if todo_name else None
 		is_wait = row.task_type == deadlines.WAIT
 		step = self.step_definition(doc, row)
-		managed = is_wait or bool(step and step.get("deadline_source"))
+		managed = checked_create or is_wait or bool(step and step.get("deadline_source"))
 		if is_wait and row.wait_state in ("cancelled", "blocked", "done"):
 			if todo_doc:
 				target = "Closed" if row.wait_state == "done" else "Cancelled"
@@ -968,7 +1040,10 @@ class ProcessEngine:
 					todo_doc.save(ignore_permissions=True)
 			return
 		manual = row.task_type == TASK_TYPE_MANUAL_CHECK
-		if ((managed or manual) and not row.verantwortlich) or not self._is_task_unlocked(doc, row):
+		# A completed creation may no longer meet its own start condition.
+		completed = checked_create and row.erfuellt and row.status == TODO_STATUS_ERLEDIGT
+		gate = self._predecessors_allow if completed else self._is_task_unlocked
+		if ((managed or manual) and not row.verantwortlich) or not gate(doc, row):
 			# A blocked successor may still be reopened, but must not be assigned yet.
 			detach = managed or (manual and (not row.verantwortlich or row is _manual_action_row.get()))
 			if todo_doc and (todo_doc.status == "Open" or detach):
@@ -1016,8 +1091,9 @@ class ProcessEngine:
 		if current_status != STATUS_IN_BEARBEITUNG and before_status != "":
 			return
 		if current_status == STATUS_IN_BEARBEITUNG and before_status != STATUS_IN_BEARBEITUNG:
+			engine_owned = {row.name for row in linked_create.opted_rows(doc)}
 			for row in doc.get(self.config.task_fieldname) or []:
-				if row.verantwortlich:
+				if row.verantwortlich and row.name not in engine_owned:
 					self._sync_todo_from_row(doc, row)
 
 	def _validate_bypass_fields(self, doc: Document) -> None:
@@ -1056,7 +1132,7 @@ class ProcessEngine:
 		for row in doc.get(self.config.task_fieldname) or []:
 			if automatic.enabled(self, doc, row):
 				continue
-			if not self._task_visible(doc, row):
+			if not self._task_visible(doc, row) and not linked_create.is_persisting_result(doc, row):
 				continue
 			handler = self._get_task_handler(row)
 			res = handler.is_fulfilled(self.config.task_handler_context, doc, row)
@@ -1151,7 +1227,10 @@ class ProcessEngine:
 			res = self._get_task_handler(row).is_fulfilled(self.config.task_handler_context, doc, row)
 			if row.pflicht and not res.fulfilled:
 				blockers.append(_("Pflichtaufgabe fachlich nicht erfuellt: {0}").format(row.aufgabe))
-			if row.pflicht and not self._is_task_unlocked(doc, row):
+			if row.pflicht and (
+				self._task_condition(doc, row, "freigabe_wenn", completed=True) is not True
+				or not self._predecessors_allow(doc, row)
+			):
 				blockers.append(_("Pflichtaufgabe noch nicht freigegeben: {0}").format(row.aufgabe))
 		blockers.extend(self._payload_required_blockers(doc))
 		for fn in self.config.completion_blockers:
@@ -1199,7 +1278,7 @@ class ProcessEngine:
 			return None
 		return next((step for step in version.get("schritte") or [] if (step.step_key or "").strip() == row.step_key.strip()), None)
 
-	def _task_condition(self, doc, row, field):
+	def _task_condition(self, doc, row, field, *, completed=False):
 		step = self.step_definition(doc, row)
 		if step is None:
 			return None if doc.get(self.config.process_version_fieldname) else True
@@ -1211,7 +1290,23 @@ class ProcessEngine:
 		except ValueError:
 			# Invalid legacy visibility must not silently waive a mandatory task.
 			return None
-		return conditions.matches(condition, conditions.document_values(doc), conditions.process_payload(doc))
+		payload = conditions.process_payload(doc)
+		if completed and field == "freigabe_wenn" and row.task_type == TASK_TYPE_CREATE_LINKED_DOC:
+			# Only the empty-output prerequisite is consumed by successful creation.
+			# Evaluate all remaining rules against current values, including for successors.
+			config = extract_task_config(step)
+			output = config.get("store_in_payload_field")
+			if (doc.doctype == linked_create.INSTANCE and config.get("allow_ai_proposals")
+				and output and payload.get(output) and row.erfuellt and row.status == TODO_STATUS_ERLEDIGT):
+				try:
+					result = json.loads(row.result_json)
+				except (TypeError, ValueError):
+					return False
+				if result == {"created": payload[output]}:
+					group, rules = condition
+					guard = {"field": f"payload.{output}", "op": "is_empty"}
+					condition = group, [rule for rule in rules if rule != guard]
+		return conditions.matches(condition, conditions.document_values(doc), payload)
 
 	def _task_visible(self, doc, row):
 		return self._task_condition(doc, row, "sichtbar_wenn") is True
@@ -1220,8 +1315,9 @@ class ProcessEngine:
 		return self._task_visible(doc, row) and self._task_condition(doc, row, "freigabe_wenn") is True
 
 	def _is_task_unlocked(self, doc: Document, row) -> bool:
-		if not self._conditions_allow(doc, row):
-			return False
+		return self._conditions_allow(doc, row) and self._predecessors_allow(doc, row)
+
+	def _predecessors_allow(self, doc: Document, row) -> bool:
 		rows = doc.get(self.config.task_fieldname) or []
 		by_key = {(getattr(r, "step_key", None) or "").strip(): r for r in rows if (getattr(r, "step_key", None) or "").strip()}
 		target = (getattr(row, "step_key", None) or "").strip()
@@ -1266,7 +1362,7 @@ class ProcessEngine:
 					return False
 				if visible and (
 					not getattr(parent_row, "erfuellt", 0)
-					or self._task_condition(doc, parent_row, "freigabe_wenn") is not True
+					or self._task_condition(doc, parent_row, "freigabe_wenn", completed=True) is not True
 				):
 					return False
 				stack.append(d_stripped)

@@ -42,13 +42,7 @@ function StatusPill({ status }) {
 
 function InstHeader({ instance, version, fortschritt, statusCounts, instanceStatus, onOpenVersion }) {
   const subjLabel = instance.subject?.label || instance.subject?.name || instance.name;
-  const subjL2Parts = [];
-  if (instance.subject?.altmieter) subjL2Parts.push(instance.subject.altmieter);
-  if (instance.subject?.neumieter_intended) subjL2Parts.push(instance.subject.neumieter_intended);
-  const sub2 = subjL2Parts.join(" → ");
-  const uebergabe = instance.subject?.uebergabe_geplant
-    ? new Date(instance.subject.uebergabe_geplant).toLocaleDateString("de-DE", { day: "2-digit", month: "long", year: "numeric" })
-    : null;
+  const sub2 = instance.subject?.subtitle;
 
   return (
     <header className="inst-header">
@@ -62,13 +56,7 @@ function InstHeader({ instance, version, fortschritt, statusCounts, instanceStat
           <span>{subjLabel}</span>
           <span className="pi-id">{instance.name}</span>
         </div>
-        {(sub2 || uebergabe) && (
-          <div className="subj-l2">
-            {sub2}
-            {sub2 && uebergabe && <span className="arrow">·</span>}
-            {uebergabe && <>Übergabe {uebergabe}</>}
-          </div>
-        )}
+        {sub2 && <div className="subj-l2">{sub2}</div>}
       </div>
 
       <div style={{ flex: 1 }}></div>
